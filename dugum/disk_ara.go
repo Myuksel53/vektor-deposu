@@ -112,6 +112,15 @@ func (e *VektorEsleme) Tara(sorgu []float32, k int) []vektor.Sonuc {
 
 // Kapat, eşlemeyi kaldırır (munmap). Dosyayı kapatmaz.
 func (e *VektorEsleme) Kapat() error {
-	// TODO (Adım 8)
-	return nil
+	e.mu.Lock() // devam eden aramalar bitsin
+	defer e.mu.Unlock()
+
+	if e.esleme == nil { // hiç eşlenmemiş (boş dosya) ya da zaten kapalı
+		return nil
+	}
+	err := syscall.Munmap(e.esleme) // pencereyi kapat
+	e.esleme = nil
+	e.adet = 0 // bundan sonra Tara çağrılırsa çökmesin, boş dönsün
+	return err
+
 }

@@ -5,15 +5,20 @@ package dugum
 // fonksiyonları çağırır; bu dosya disk.go'dan hiçbir şey çağırmaz.
 
 import (
-	"os"      // File
-	"sync"    // RWMutex
-	"syscall" // Mmap, Munmap
+	"encoding/binary" // LittleEndian: baytları sayıya çevirmek
+	"math"            // Float32frombits
+	"os"              // File
+	"sync"            // RWMutex
+	"syscall"         // Mmap, Munmap
 
 	"vektordeposu/vektor" // Bayt, Sonuc
 )
 
 // kayitBoyu, vektor.dat'taki bir kaydın bayt uzunluğudur: 8 (id) + 1536 (vektör) = 1544.
 const kayitBoyu = 8 + vektor.Bayt
+
+// enAzEsleme, ilk büyütmede ayrılan en küçük eşleme boyudur (64 MB).
+const enAzEsleme = 64 << 20
 
 // VektorEsleme, mmap edilmiş vektor.dat'ı ve onu koruyan kilidi tutar.
 type VektorEsleme struct {
@@ -48,15 +53,61 @@ func YeniEsleme(f *os.File) (*VektorEsleme, error) {
 // Buyut, dosyaya yeni kayıt eklendiğinde çağrılır. Kaydet, iki fsync
 // bittikten SONRA çağırır. yeniAdet: dosyadaki toplam kayıt sayısı.
 func (e *VektorEsleme) Buyut(yeniAdet int) error {
-	// TODO (Adım 7)
+	e.mu.Lock() // yazma kilidi: eşlemeyi değiştirirken kimse aramasın
+	defer e.mu.Unlock()
+
+	gereken := yeniAdet * kayitBoyu
+	if gereken > len(e.esleme) { // eşleme yetmiyor: büyüt
+		yeniBoyut := 2 * len(e.esleme)
+		if yeniBoyut < enAzEsleme {
+			yeniBoyut = enAzEsleme
+		}
+		for yeniBoyut < gereken {
+			yeniBoyut *= 2
+		}
+		m, err := syscall.Mmap(int(e.dosya.Fd()), 0, yeniBoyut, syscall.PROT_READ, syscall.MAP_SHARED)
+		if err != nil {
+			return err // eski eşleme hâlâ sağlam, aramalar devam eder
+		}
+		if e.esleme != nil {
+			syscall.Munmap(e.esleme) // eski pencereyi kapat
+		}
+		e.esleme = m
+	}
+	e.adet = yeniAdet // artık Tara yeni kayıtları da görür
 	return nil
 }
 
 // Tara, sorguya en yakın k kaydın id ve skorunu döndürür. Metin boştur;
 // metni DiskDepo.Ara metin.dat'tan okuyup doldurur.
 func (e *VektorEsleme) Tara(sorgu []float32, k int) []vektor.Sonuc {
-	// TODO (Adım 6)
-	return nil
+	e.mu.RLock() // okuma kilidi: aramalar aynı anda olabilir, Buyut beklesin
+	defer e.mu.RUnlock()
+
+	enIyi := make([]vektor.Sonuc, 0, k+1) // "en iyi k aday" listesi
+
+	for i := 0; i < e.adet; i++ {
+		kayit := e.esleme[i*kayitBoyu : (i+1)*kayitBoyu] // i. kaydın 1544 baytı
+		id := binary.LittleEndian.Uint64(kayit[0:8])     // ilk 8 bayt: id
+
+		var skor float32
+		for j := 0; j < vektor.Boyut; j++ { // 384 sayı
+			x := math.Float32frombits(binary.LittleEndian.Uint32(kayit[8+j*4:]))
+			skor += x * sorgu[j] // iç çarpım
+		}
+
+		if len(enIyi) < k { // liste daha dolmadı: direkt ekle
+			enIyi = append(enIyi, vektor.Sonuc{ID: id, Skor: skor})
+			enIyi = vektor.EnIyiK(enIyi, k)
+			continue
+		}
+		son := enIyi[k-1] // listedeki en kötü aday
+		if skor > son.Skor || (skor == son.Skor && id < son.ID) {
+			enIyi = append(enIyi, vektor.Sonuc{ID: id, Skor: skor})
+			enIyi = vektor.EnIyiK(enIyi, k) // sırala, en kötüyü at
+		}
+	}
+	return enIyi
 }
 
 // Kapat, eşlemeyi kaldırır (munmap). Dosyayı kapatmaz.

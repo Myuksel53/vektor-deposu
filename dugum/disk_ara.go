@@ -5,8 +5,9 @@ package dugum
 // fonksiyonları çağırır; bu dosya disk.go'dan hiçbir şey çağırmaz.
 
 import (
-	"os"   // File
-	"sync" // RWMutex
+	"os"      // File
+	"sync"    // RWMutex
+	"syscall" // Mmap, Munmap
 
 	"vektordeposu/vektor" // Bayt, Sonuc
 )
@@ -25,8 +26,23 @@ type VektorEsleme struct {
 // YeniEsleme, açık vektor.dat dosyasını mmap ile belleğe eşler.
 // AcDiskDepo, kurtarma (ftruncate) bittikten SONRA çağırır.
 func YeniEsleme(f *os.File) (*VektorEsleme, error) {
-	// TODO (Adım 5)
-	return &VektorEsleme{dosya: f}, nil
+	bilgi, err := f.Stat() // fstat: dosyanın boyunu öğren
+	if err != nil {
+		return nil, err
+	}
+	boyut := int(bilgi.Size())
+	e := &VektorEsleme{dosya: f, adet: boyut / kayitBoyu}
+
+	if boyut == 0 { // boş dosya eşlenemez; ilk kayıtta Buyut eşleyecek
+		return e, nil
+	}
+
+	m, err := syscall.Mmap(int(f.Fd()), 0, boyut, syscall.PROT_READ, syscall.MAP_SHARED)
+	if err != nil {
+		return nil, err
+	}
+	e.esleme = m
+	return e, nil
 }
 
 // Buyut, dosyaya yeni kayıt eklendiğinde çağrılır. Kaydet, iki fsync

@@ -40,12 +40,24 @@ package dugum
 // hash/crc32, sync. Hazır veritabanı kütüphanesi kullanılamaz.
 
 import (
+	"os"   // File
+	"sync" // RWMutex
+
 	"vektordeposu/vektor" // Sonuc
 )
 
 type DiskDepo struct {
 	klasor string
-	// TODO: açık dosyalar, id → ofset haritası, mmap edilmiş bölge, kilitler...
+
+	mu sync.RWMutex // Kaydet ve Ara aynı anda çalışabilmektedir
+
+	metinDosya  *os.File // açık metin.dat
+	vektorDosya *os.File // açık vektor.dat
+
+	harita    map[uint64]int64 // id → kaydın metin.dat'taki başlangıç konumu
+	metinBoyu int64            // metin.dat'ın şu anki boyu (yeni kayıt buradan başlar)
+
+	// TODO (Merve): mmap edilmiş bölge
 }
 
 // AcDiskDepo, klasördeki dosyaları açmakta (yoksa oluşturmakta), kurtarma

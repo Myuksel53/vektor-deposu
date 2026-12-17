@@ -35,7 +35,7 @@ func YeniEsleme(f *os.File) (*VektorEsleme, error) {
 	if err != nil {
 		return nil, err
 	}
-	boyut := int(bilgi.Size())
+	boyut := int(bilgi.Size()) // Kaç kayıt olduğunu hesaplar
 	e := &VektorEsleme{dosya: f, adet: boyut / kayitBoyu}
 
 	if boyut == 0 { // boş dosya eşlenemez; ilk kayıtta Buyut eşleyecek
@@ -43,7 +43,7 @@ func YeniEsleme(f *os.File) (*VektorEsleme, error) {
 	}
 
 	m, err := syscall.Mmap(int(f.Fd()), 0, boyut, syscall.PROT_READ, syscall.MAP_SHARED)
-	if err != nil {
+	if err != nil { // Eşleme başarısız olursa hata döner
 		return nil, err
 	}
 	e.esleme = m

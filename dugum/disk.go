@@ -44,6 +44,7 @@ import (
 	"errors"          // New
 	"fmt"             // Errorf
 	"hash/crc32"      // ChecksumIEEE
+	"log"             // Printf
 	"os"              // File, OpenFile, MkdirAll
 	"path/filepath"   // Join
 	"sync"            // RWMutex
@@ -55,6 +56,7 @@ const (
 	baslikBoyu      = 16             // metin.dat kayıt başlığı: id (8) + uzunluk (4) + crc32 (4)
 	vektorBoyu      = 1536           // 384 × float32
 	vektorKayitBoyu = 8 + vektorBoyu // vektor.dat'ta bir kayıt: id (8) + vektör = 1544
+	enFazlaMetin    = 16 << 20       // bundan büyük uzunluk alanı bozuk başlık demektir
 )
 
 type DiskDepo struct {
@@ -71,13 +73,8 @@ type DiskDepo struct {
 	// TODO (Merve): mmap edilmiş bölge
 }
 
-// AcDiskDepo, klasördeki dosyaları açmakta (yoksa oluşturmakta) ve depoyu
-// kullanıma hazırlamaktadır.
-//
-// TODO (2. hafta): açılışta metin.dat'ı tarayıp haritayı kurmak, CRC doğrulamak ve
-// yarım sonu ftruncate ile kesmek (kurtarma, ödev metni 5.3). O zamana kadar harita
-// boş başlamaktadır; yani düğüm yeniden açılınca idempotentlik yalnızca o açılıştan
-// sonra gelen kayıtlar için geçerlidir.
+// AcDiskDepo, klasördeki dosyaları açmakta (yoksa oluşturmakta), kurtarma
+// adımlarını uygulamakta (kurtar) ve depoyu kullanıma hazırlamaktadır.
 func AcDiskDepo(klasor string) (*DiskDepo, error) {
 	// Veri klasörü yoksa oluştur
 	if err := os.MkdirAll(klasor, 0755); err != nil {
@@ -85,30 +82,114 @@ func AcDiskDepo(klasor string) (*DiskDepo, error) {
 	}
 
 	// İki dosyayı aç. O_APPEND: her write dosyanın sonuna yapılır (append-only).
-	metinD, err := os.OpenFile(filepath.Join(klasor, "metin.dat"), os.O_RDWR|os.O_CREATE|os.O_APPEND, 0644)
+	metinD, err := os.OpenFile(filepath.Join(klasor, "metin.dat"), os.O_RDWR|os.O_CREATE|os.O_APPEND, 0644) // append olmasaydı düğüm yeniden açıldıktan sonra kaydet kadyı dosyanın  başına yazardo ofset 0 dan
 	if err != nil {
 		return nil, err
 	}
-	vektorD, err := os.OpenFile(filepath.Join(klasor, "vektor.dat"), os.O_RDWR|os.O_CREATE|os.O_APPEND, 0644)
+	vektorD, err := os.OpenFile(filepath.Join(klasor, "vektor.dat"), os.O_RDWR|os.O_CREATE|os.O_APPEND, 0644) // create olmasaydı düğüm ilk kez açıldığında idosya yoktur-düğüm programı kapanır kümeye hiç katılamazdı
 	if err != nil {
-		metinD.Close()
+		metinD.Close() //
 		return nil, err
 	}
 
-	// Yeni kaydın metin.dat'ta nereden başlayacağını bilmek için mevcut boyu al
-	st, err := metinD.Stat()
-	if err != nil {
+	// Kurtarma: haritayı kur, yarım ya da uyuşmayan sonları kes
+	d := &DiskDepo{klasor: klasor, metinDosya: metinD, vektorDosya: vektorD}
+	if err := d.kurtar(); err != nil {
 		metinD.Close()
 		vektorD.Close()
 		return nil, err
 	}
-	return &DiskDepo{
-		klasor:      klasor,
-		metinDosya:  metinD,
-		vektorDosya: vektorD,
-		harita:      map[uint64]int64{},
-		metinBoyu:   st.Size(),
-	}, nil
+	return d, nil
+}
+
+// kayitKonumu, taramada bulunan bir kaydın id'sini ve metin.dat'taki başlangıç konumunu tutar.
+type kayitKonumu struct {
+	id    uint64
+	ofset int64
+}
+
+// kurtar, açılışta (kill -9 sonrası dahil) iki dosyayı tutarlı hâle getirmekte ve
+// id → ofset haritasını kurmaktadır 
+func (d *DiskDepo) kurtar() error {
+	// --- metin.dat'ı baştan tara: her kaydın CRC'sini doğrula ---
+	st, err := d.metinDosya.Stat() // stat dosyanın boyunu öğrenir 
+	if err != nil {
+		return err
+	}
+	boy := st.Size()
+
+	var kayitlar []kayitKonumu // sağlam olanlar id ve konumuyla
+	var ofset int64
+	for ofset < boy { //  dosyanın sonuna kadar tekrarla
+		var b [baslikBoyu]byte
+		if _, err := d.metinDosya.ReadAt(b[:], ofset); err != nil { //16 baytlık başlığı okurr 
+			break // başlık yarım
+		}
+		id := binary.LittleEndian.Uint64(b[0:8]) // başlığı 3 e böldü 
+		uz := binary.LittleEndian.Uint32(b[8:12])
+		crc := binary.LittleEndian.Uint32(b[12:16])
+		if uz == 0 || uz > enFazlaMetin {
+			break // saçma uzunluk
+		}
+		metin := make([]byte, uz) //başlığın dediği kadar metni okur
+		if _, err := d.metinDosya.ReadAt(metin, ofset+baslikBoyu); err != nil {
+			break // dosya metnin ortasında bitti
+		}
+		if crc32.ChecksumIEEE(metin) != crc { //okunan metnin crcsini hesaplar
+			break // aynı değikse bozuk
+		}
+		kayitlar = append(kayitlar, kayitKonumu{id, ofset}) //listeye ekler sağlam
+		ofset += baslikBoyu + int64(uz) // ofseti 16 + uz bayt  ileri taşırr
+	}
+
+	// --- vektor.dat'taki tam kayıt sayısı (yarım sondaki kayıt sayılmaz) ---
+	vst, err := d.vektorDosya.Stat()
+	if err != nil {
+		return err
+	}
+	vektorSayisi := vst.Size() / vektorKayitBoyu
+
+	// --- iki dosyayı uyuştur ---
+	// Kaydet önce metin.dat'a, sonra vektor.dat'a yazdığı için iki dosyada ortak olan,
+	// baştaki n kayıttır. Fazlası, istemciye OK denmemiş yarım kalmış bir Kaydet'tir.
+	toplam := int64(len(kayitlar)) //sağlam skayıt sayısı
+	n := toplam // ikisinin en küçüğü (ortak olan)
+	if vektorSayisi < n {
+		n = vektorSayisi
+	}
+	yeniMetinBoyu := ofset
+	if n < toplam { //metin fazlaysa //koşul olmassaydı  n= toplam ,düğüm çökerdi ama yarım kalma(kill -9) açılma türünde düğüm çalışırdı
+		yeniMetinBoyu = kayitlar[n].ofset //n kaydın başladıüı konum --neden n çünkü liste(kayıt) 0 dan saymaya başlar
+	} // değilse taramını bittiği ofset (n ==toplam)
+	
+	kayitlar = kayitlar[:n]  // o numaralı n çıkarılır-- 4 kayıt varsa kayı0123 var kayıt 4 yok o yüzden n çıkarılır
+
+	if yeniMetinBoyu < boy { //metin.dat Truncate ile kısaltır
+		log.Printf("disk: metin.dat'ın sonundaki %d bayt kesiliyor (yarım/bozuk/uyuşmayan kayıt)", boy-yeniMetinBoyu)
+		if err := d.metinDosya.Truncate(yeniMetinBoyu); err != nil { // ftruncate- printf olduğu için düğümün günlüğüne yazaar-dccker compose log ike görürsün
+			return err
+		} //n. kayıt + yarım kayıt gider 
+		if err := d.metinDosya.Sync(); err != nil { // sync ile kalıcı yapar
+			return err
+		}
+	}
+	if vst.Size() > n*vektorKayitBoyu {
+		log.Printf("disk: vektor.dat'ın sonundaki %d bayt kesiliyor", vst.Size()-n*vektorKayitBoyu)
+		if err := d.vektorDosya.Truncate(n * vektorKayitBoyu); err != nil { // n *1544 fazla bayt varsa
+			return err //kes
+		}
+		if err := d.vektorDosya.Sync(); err != nil {
+			return err
+		}
+	}
+
+	// --- haritayı kur ---
+	d.harita = make(map[uint64]int64, len(kayitlar)) // boş harita yap
+	for _, k := range kayitlar {  //kalan her n kaydı için harita[id] = ofset yazar
+		d.harita[k.id] = k.ofset
+	}
+	d.metinBoyu = yeniMetinBoyu //metin boyu güncellernir kaydet oradan başlar
+	return nil //hata yokk
 }
 
 // ekle, baytları dosyanın sonuna yazmakta ve diske zorlamaktadır (write → fsync).
@@ -129,11 +210,11 @@ func (d *DiskDepo) Kaydet(id uint64, metin string, v []byte) error {
 		return errors.New("boş metin kaydedilemez")
 	}
 
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.mu.Lock() 
+	defer d.mu.Unlock() //bu ve üstte ki olmasaydı  iki istek(kaydet örn x ve y) gelirdi ve aynı id o zaman (metinda.t ve verktor datta iki kez olurdu )-idempotemlik bozulur sonra iki farklı kayıt aynı anda ileryeleyen aşamada aynı boyda olduğu ölçülür ofsette aynı (aşlangıç konumu) ama dosyada farklı yerdeler Getir(Y) farklı yerden okur ve crc hatası alırdı
 
 	// Aynı id ikinci kez geldiyse hiçbir şey yazmadan başarılı dön (idempotent).
-	if _, var_ := d.harita[id]; var_ {
+	if _, var_ := d.harita[id]; var_ { 
 		return nil
 	}
 
@@ -164,8 +245,27 @@ func (d *DiskDepo) Kaydet(id uint64, metin string, v []byte) error {
 }
 
 func (d *DiskDepo) Getir(id uint64) (string, bool, error) {
-	// TODO: id → ofset haritasından metin.dat'taki yeri bulunuz (pread kullanılabilir).
-	return "", false, ErrYapilmadi
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	ofset, var_ := d.harita[id] 
+	if !var_ {  //id haritası yoksa hata dönmez  RETURN "" METİNİN İÇİ BOŞ 
+		return "", false, nil // false  bulundu:böyle kayıt yok,kayot var okudu true ve nil,yoksa false ve nil
+	}
+	var b [baslikBoyu]byte
+	if _, err := d.metinDosya.ReadAt(b[:], ofset); err != nil { // pread linuxdaki sitem sağrısı // dosyanın ofseti baytından b kadar oku 
+		return "", false, err
+	}
+	uz := binary.LittleEndian.Uint32(b[8:12])
+	crc := binary.LittleEndian.Uint32(b[12:16])
+	metin := make([]byte, uz)
+	if _, err := d.metinDosya.ReadAt(metin, ofset+baslikBoyu); err != nil { // neden ofset+ baslıkboyu sebeb ilk 16 bayt başlık kısmı metin onun arkasından geliyor
+		return "", false, err
+	}
+	if crc32.ChecksumIEEE(metin) != crc { //kurtar düğüm açılırken crc kontrollü yapıyor getirde neden bir kez daha yapıyorr?? ----düğüm saatlerce açık olabilir ve b sonra bozulabilir  o  an okuduğumuz baytlar sağlam mı değil mi diye(disk arızası ,başka bir program dosyaya yazmış olabilir,yanlış konum okumuş olaibilir) o yüzden
+		return "", false, errors.New("metin.dat kaydı bozuk (CRC tutmadı)")
+	}
+	return string(metin), true, nil
 }
 
 func (d *DiskDepo) Ara(sorgu []float32, k int) ([]vektor.Sonuc, error) {
@@ -174,11 +274,19 @@ func (d *DiskDepo) Ara(sorgu []float32, k int) ([]vektor.Sonuc, error) {
 }
 
 func (d *DiskDepo) Sayi() int {
-	// TODO
-	return 0
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return len(d.harita)
 }
 
 func (d *DiskDepo) Kapat() error {
-	// TODO: munmap, close
-	return nil
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	// TODO (Merve ile birlikte): eşlemenin munmap'i (disk_ara.go'daki Kapat)
+	e1 := d.metinDosya.Close()
+	e2 := d.vektorDosya.Close()
+	if e1 != nil {
+		return e1
+	}
+	return e2
 }

@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
-# Çökme testleri: ödev metnindeki T2 ve T3 senaryolarını otomatik çalıştırır, her biri için GECTI ya da KALDI basar.
+# Çökme testleri: ödev metnindeki T2, T3 ve T4 senaryolarını otomatik çalıştırır, her biri için GECTI ya da KALDI basar.
 #
 # Kullanım (repo klasöründe):
 #
-#   bash scripts/cokme-testi.sh            # T2 ve T3
+#   bash scripts/cokme-testi.sh            # T2, T3 ve T4
 #   bash scripts/cokme-testi.sh t2         # yalnızca T2
 #   bash scripts/cokme-testi.sh t3         # yalnızca T3
+#   bash scripts/cokme-testi.sh t4         # yalnızca T4
 #
 # DİKKAT: Her test kümeyi verileriyle birlikte silip (docker compose down -v)
 # sahte-embedder ile sıfırdan kurar. Depo türü .env'deki DEPO'dan, yerleşim
 # kume.conf'taki YERLESIM'den alınır.
 #
 # Ayarlanabilenler: N2=10000 (T2 kayıt sayısı), N3=20000 (T3 kayıt sayısı),
+#                   N4=5000 (T4 kayıt sayısı),
 #                   KURBAN=3 (T2'de öldürülecek düğüm; T3'te rastgele seçilir)
 
 
@@ -20,6 +22,7 @@ cd "$(dirname "$0")/.." # script nereden çalıştırılırsa çalıştırılsı
 
 N2=${N2:-10000} # N2 verilmediyse 10000 olsun (N2=2000 bash scripts/cokme-testi.sh yazarak küçük sayıyla deneyebiliriz)
 N3=${N3:-20000}
+N4=${N4:-5000}
 KURBAN=${KURBAN:-3}
 SORGU_SAYISI=20
 CIKTI=$(mktemp -d /tmp/cokme-testi.XXXX) # ara dosyalar için /tmp altında yeni bir klasör açar. Test kalınca içine bakıp nedenini görebiliriz
@@ -64,6 +67,11 @@ kume_kur() {
     echo "  küme sıfırdan kuruluyor (sahte-embedder)..."
     docker compose down -v --remove-orphans >/dev/null 2>&1 || true
     EMBEDDER=sahte-embedder docker compose up -d --build koordinator dugum >/dev/null 2>&1
+    hepsi_canli_bekle
+}
+
+# hepsi_canli_bekle: bütün düğümler STATS'ta CANLI görünene kadar bekler (en çok 60 sn).
+hepsi_canli_bekle() {
     local beklenen
     beklenen=$(docker compose ps -q dugum | wc -l)
     for _ in $(seq 1 60); do
@@ -124,6 +132,13 @@ t2() {
     stats | sed 's/^/  /'
 
     ask_sonuclari >"$CIKTI/t2-ask-once.txt"
+    # ASK hiç çalışmıyorsa "önce boş, sonra boş: aynı" deyip yanlışlıkla GECTI vermeyelim.
+    local dolu_ask
+    dolu_ask=$(grep -c '^RESULTS 10$' "$CIKTI/t2-ask-once.txt" || true)
+    if [[ $dolu_ask -lt $SORGU_SAYISI ]]; then
+        echo "  ASK: $SORGU_SAYISI sorgunun yalnızca $dolu_ask tanesi 10 sonuç döndürdü (çökmeden önce)"
+        [[ -n $neden ]] || neden="ASK çökmeden önce de sonuç döndürmüyor ($dolu_ask / $SORGU_SAYISI)"
+    fi
 
     echo "  dugum-$KURBAN kill -9"
     docker kill -s KILL "vektor-deposu-dugum-$KURBAN" >/dev/null
@@ -197,19 +212,78 @@ t3() {
     T3_SONUC=$(sonuc T3 "yük altında kill -9 ve yeniden başlatma" "$neden")
 }
 
+# ---------------------------------------------------------------- T4
+# Koordinatör bayıltılır. Ayılınca katalog.log'dan her kaydın yerini
+# hatırlamalı ve yeni kayıtları kaldığı yerden almalıdır.
+
+t4() {
+    echo "T4: $N4 kayıt, koordinatör kill -9 ve yeniden başlatma, sonra GET'ler ve yeni ADD'ler"
+    kume_kur
+    local neden=""
+
+    # 1. Kayıtları ekle
+    cumleler 1 "$N4" >"$CIKTI/t4-kayitlar.txt"
+    awk -F'\t' '{ print "ADD " $1 " " $2 }' "$CIKTI/t4-kayitlar.txt" | gonder >"$CIKTI/t4-add.txt"
+    local ok
+    ok=$(grep -c '^OK$' "$CIKTI/t4-add.txt" || true)
+    echo "  ADD: $ok / $N4 OK"
+    [[ $ok -eq $N4 ]] || neden="$((N4 - ok)) ADD OK almadı"
+
+    # 2. Koordinatörü öldür ve yeniden başlat
+    echo "  koordinatör kill -9"
+    docker kill -s KILL vektor-deposu-koordinator-1 >/dev/null
+    echo "  koordinatör yeniden başlatılıyor"
+    docker start vektor-deposu-koordinator-1 >/dev/null
+    if ! hepsi_canli_bekle; then
+        [[ -n $neden ]] || neden="koordinatör yeniden başlayınca düğümler kümeye dönmedi"
+    fi
+
+    # 3. Koordinatör kayıt sayısını hatırlıyor mu?
+    local toplam
+    toplam=$(stats | awk '$1 == "TOPLAM" { print $2 }')
+    echo "  STATS: TOPLAM ${toplam:-?} (beklenen $N4)"
+    if [[ ${toplam:-0} -ne $N4 && -z $neden ]]; then
+        neden="koordinatör yeniden başlayınca TOPLAM ${toplam:-?} oldu, $N4 olmalıydı"
+    fi
+
+    # 4. Eski kayıtların hepsi okunabiliyor mu?
+    local okunamayan
+    okunamayan=$(get_dogrula "$CIKTI/t4-kayitlar.txt")
+    echo "  GET: $((N4 - okunamayan)) / $N4 doğru metin"
+    if [[ $okunamayan -gt 0 && -z $neden ]]; then
+        neden="$okunamayan id okunamadı: $(ilk_idler "$CIKTI/okunamayan.txt")..."
+    fi
+
+    # 5. Yeni ADD'ler devam ediyor mu? Eski bir id ikinci kez eklenmemeli (ERROR VAR).
+    cumleler "$((N4 + 1))" "$((N4 + 100))" >"$CIKTI/t4-yeni.txt"
+    local yeni_ok
+    yeni_ok=$(awk -F'\t' '{ print "ADD " $1 " " $2 }' "$CIKTI/t4-yeni.txt" | gonder | grep -c '^OK$' || true)
+    echo "  yeni ADD: $yeni_ok / 100 OK"
+    [[ $yeni_ok -eq 100 || -n $neden ]] || neden="yeniden başlatmadan sonra $((100 - yeni_ok)) yeni ADD OK almadı"
+
+    local tekrar
+    tekrar=$(cumleler 1 1 | awk -F'\t' '{ print "ADD " $1 " " $2 }' | gonder)
+    echo "  eski id 1 tekrar eklenince: $tekrar (beklenen ERROR VAR)"
+    [[ $tekrar == "ERROR VAR" || -n $neden ]] || neden="id 1 ikinci kez eklenebildi (katalog unutulmuş)"
+
+    T4_SONUC=$(sonuc T4 "koordinatör kill -9 ve yeniden başlatma, $N4 GET + yeni ADD" "$neden")
+}
+
 # ---------------------------------------------------------------- ana akış
 
-T2_SONUC="" T3_SONUC=""
+T2_SONUC="" T3_SONUC="" T4_SONUC=""
 case ${1:-hepsi} in
 t2) t2 ;;
 t3) t3 ;;
-hepsi) t2; echo; t3 ;;
-*) echo "kullanım: bash scripts/cokme-testi.sh [t2|t3|hepsi]" >&2; exit 2 ;;
+t4) t4 ;;
+hepsi) t2; echo; t3; echo; t4 ;;
+*) echo "kullanım: bash scripts/cokme-testi.sh [t2|t3|t4|hepsi]" >&2; exit 2 ;;
 esac
 
 echo
 echo "================ SONUÇ ================"
 [[ -z $T2_SONUC ]] || echo "$T2_SONUC"
 [[ -z $T3_SONUC ]] || echo "$T3_SONUC"
+[[ -z $T4_SONUC ]] || echo "$T4_SONUC"
 echo "Ara dosyalar: $CIKTI"
-grep -q KALDI <<<"$T2_SONUC$T3_SONUC" && exit 1 || exit 0
+grep -q KALDI <<<"$T2_SONUC$T3_SONUC$T4_SONUC" && exit 1 || exit 0

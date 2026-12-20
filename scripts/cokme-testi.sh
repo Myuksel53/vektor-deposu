@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Çökme testleri: ödev metnindeki T2 ve T3 senaryolarını otomatik çalıştırır,
-# her biri için GECTI ya da KALDI basar.
+# Çökme testleri: ödev metnindeki T2 ve T3 senaryolarını otomatik çalıştırır, her biri için GECTI ya da KALDI basar.
 #
 # Kullanım (repo klasöründe):
 #
@@ -14,23 +13,28 @@
 #
 # Ayarlanabilenler: N2=10000 (T2 kayıt sayısı), N3=20000 (T3 kayıt sayısı),
 #                   KURBAN=3 (T2'de öldürülecek düğüm; T3'te rastgele seçilir)
-set -euo pipefail
-cd "$(dirname "$0")/.."
 
-N2=${N2:-10000}
+
+set -euo pipefail  #bir komut hata verirse dur, sessizce devam etme
+cd "$(dirname "$0")/.." # script nereden çalıştırılırsa çalıştırılsın repo klasörüne geçer
+
+N2=${N2:-10000} # N2 verilmediyse 10000 olsun (N2=2000 bash scripts/cokme-testi.sh yazarak küçük sayıyla deneyebiliriz)
 N3=${N3:-20000}
 KURBAN=${KURBAN:-3}
 SORGU_SAYISI=20
-CIKTI=$(mktemp -d /tmp/cokme-testi.XXXX) # ara dosyalar; incelemek için silinmez
+CIKTI=$(mktemp -d /tmp/cokme-testi.XXXX) # ara dosyalar için /tmp altında yeni bir klasör açar. Test kalınca içine bakıp nedenini görebiliriz
 
 # ---------------------------------------------------------------- yardımcılar
 
-# gonder: stdin'deki komutları tek bağlantıyla koordinatöre gönderir, cevapları basar.
+# gonder: Komutları koordinatöre gönderir, cevapları basar
+#   cat: Gelen komutları olduğu gibi aktarır, sonuna QUIT ekler.
+#   docker compose exec -T koordinator nc ...: Koordinatörün içinde nc ile 7000 portuna bağlanır.
+#   grep -v '^BYE$': Sondaki BYE satırını atar.
 gonder() {
     { cat; echo QUIT; } | docker compose exec -T koordinator nc -N 127.0.0.1 7000 | grep -v '^BYE$' || true
 }
 
-stats() { echo STATS | gonder; }
+stats() { echo STATS | gonder; } # STATS gönderir
 
 # cumle: id'den her seferinde aynı cümleyi üretir (testler tekrarlanabilir olsun).
 # Çıktı: "id<TAB>metin" satırları.
@@ -44,7 +48,7 @@ cumleler() { # ilk son
     }'
 }
 
-# sabit_sorgular: T2'de çökmeden önce ve sonra sorulan 20 ASK 10 sorgusu.
+# sabit_sorgular: T2'de çökmeden önce ve sonra sorulan 20 ASK 10 sorgusu. (Hep aynı 20 soruyu üretir)
 sabit_sorgular() {
     for j in $(seq 1 "$SORGU_SAYISI"); do
         cumleler "$((j * 37))" "$((j * 37))" | awk -F'\t' '{ print "ASK 10 " $2 }'
@@ -88,8 +92,8 @@ durum_bekle() { # no durum
 # Okunamayan id'leri $CIKTI/okunamayan.txt dosyasına yazar, sayısını basar.
 get_dogrula() { # dosya
     cut -f1 "$1" | sed 's/^/GET /' | gonder >"$CIKTI/get-cevap.txt"
-    paste "$1" "$CIKTI/get-cevap.txt" |
-        awk -F'\t' '$3 != "TEXT " $2 { print $1 }' >"$CIKTI/okunamayan.txt"
+    paste "$1" "$CIKTI/get-cevap.txt" | # paste iki dosyayı yan yana koyar
+        awk -F'\t' '$3 != "TEXT " $2 { print $1 }' >"$CIKTI/okunamayan.txt" # awk, satır satır "beklenen metin ile gelen metin aynı mı?" diye bakar, farklı olanların ID'lerini okunamayan.txt'ye yazar.
     wc -l <"$CIKTI/okunamayan.txt"
 }
 
@@ -101,7 +105,7 @@ sonuc() { # test açıklama kaldı_nedeni
     else
         echo "$1 ($2): KALDI  ($3)"
     fi
-}
+} # GECTI ya da KALDI basar
 
 # ---------------------------------------------------------------- T2
 
@@ -123,7 +127,7 @@ t2() {
 
     echo "  dugum-$KURBAN kill -9"
     docker kill -s KILL "vektor-deposu-dugum-$KURBAN" >/dev/null
-    durum_bekle "$KURBAN" OLU
+    durum_bekle "$KURBAN" OLU #6 saniye ses gelmezse OLU sayarız
 
     local okunamayan
     okunamayan=$(get_dogrula "$CIKTI/t2-kayitlar.txt")

@@ -123,13 +123,13 @@ func (k *Katalog) kurtar() error {
 		k.kayitlar[binary.LittleEndian.Uint64(kayit)] = dugumler
 		ofset = son
 	}
-	if ofset < len(b) { //bu if bloğunda: Parmak dosyanın sonunda değilse gerisi bozuktur. Truncate(48) dosyayı 48. bayttan keser.
+	if ofset < len(b) { //bu if bloğunda: Parmak dosyanın sonunda değilse gerisi bozuktur. Truncate(ofset) dosyayı son sağlam kaydın bittiği yerden keser (örnekte 48. bayttan).
 		log.Printf("katalog: sondaki %d bozuk bayt kesiliyor", len(b)-ofset)
 		if err := k.dosya.Truncate(int64(ofset)); err != nil {
 			return err
 		}
 	}
-	k.boy = int64(ofset)  // boy=48, yani yeni kayıt buradan devam edecek.
+	k.boy = int64(ofset)  // boy = son sağlam kaydın sonu (örnekte 48); yeni kayıt buradan devam edecek.
 	return k.dosya.Sync() // fsync ile kesme işlemini de kalıcı yapar.
 }
 

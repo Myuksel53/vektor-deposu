@@ -1,14 +1,14 @@
 package koordinator
 
 import (
-	"encoding/binary"
-	"fmt"
-	"hash/crc32"
-	"io"
-	"log"
-	"os"
-	"path/filepath"
-	"sync"
+	"encoding/binary" //Sayıyı bayta, baytı sayıya çevirmek
+	"fmt"             //Hata metni
+	"hash/crc32"      //Kontrol sayısı hesaplamak
+	"io"              //Dosyayı Okumak
+	"log"             //Ekrana Bilgi
+	"os"              //Dosya Açmak
+	"path/filepath"   //Klasör ve dosya adını birleştirmek
+	"sync"            //Kilitler
 )
 
 // katalog.log kaydı (little-endian):
@@ -20,24 +20,41 @@ import (
 //1.BÖLÜM: KAYIT BİÇİMİ, DOSYA AÇMA KURTARMA
 
 const (
-	katalogBaslik = 16
-	maksKopya     = 64
+	katalogBaslik = 16 //Her kaydın başındaki sabit kısım: 8 (cümle no) + 4 (düğüm sayısı) + 4 (CRC) = 16 bayt
+	maksKopya     = 64 //Bir kayıtta en fazla 64 düğüm olabilir. Okurken "3 milyar düğüm" gibi saçma bir sayı çıkarsa satırın bozuk olduğunu anlarız
 )
 
 type Katalog struct {
 	yazMu sync.Mutex // dosyaya aynı anda tek kişi yazar
-	dosya *os.File
-	boy   int64 // son sağlam kaydın bittiği yer
+	dosya *os.File   //dosya:Açık duran katalog.log
+	boy   int64      // son sağlam kaydın bittiği yer, dosya yarım kalırsa buradan keseriz
 
 	mu       sync.Mutex          // aşağıdaki iki haritayı korur
-	kayitlar map[uint64][]uint32 // id → düğümler
+	kayitlar map[uint64][]uint32 // id → düğümler. Her GET'te diski okumamak için var.
 	bekleyen map[uint64]bool     // şu an eklenmekte olan id'ler
 }
 
-func katalogCRC(b []byte) uint32 {
-	c := crc32.ChecksumIEEE(b[:12])
-	return crc32.Update(c, crc32.IEEETable, b[katalogBaslik:])
+func katalogCRC(b []byte) uint32 { //Kayıtta CRC'nin kendisi 12-15. baytlarda durur. Henüz hesaplanmamış bir sayıyı hesaba katamayız, o yüzden onu atlarız
+	c := crc32.ChecksumIEEE(b[:12])                            //b[:12]: Baştaki 12 bayt (cümle no + düğüm sayısı)
+	return crc32.Update(c, crc32.IEEETable, b[katalogBaslik:]) //b[katalogBaslik]: 16. bayttan sonrası (düğümler). Update, hesaba kaldığı yerden devam eder
 }
+
+/*
+
+Örneğin; katalogKaydi(16,[2,5] çağrıldığında):
+~ make'li satır: 16+4*2=24 baytlık boş kutu açar
+~ (b[0:],id): 0. bayttan itibaren 16 yazar (cümle no)
+~ (b[8:], uint32(len(dugumler))): 8. bayttan itibaren 2 yazar (kaç düğüm)
+~ for: 16. bayta 2, 20. bayta 5 yazar (düğümler)
+~ (b[12:]: katalogCRC(b)): En son CRC'yi hesaplayıp 12. bayta yazar
+~ return: Hazır satırı geri verir
+
+Uint64 ve Uint32: 8 baytlık ve 4 baytlık sayı.
+LittleEndian: Sayının küçük baytı önce yazılır. Yazarken ve okurken aynı düzeni kullanmamız yeterli.
+
+**bu fonskiyon diske bir şey yazmaz, yalnızca satırı bellekte hazırlar.
+
+*/
 
 func katalogKaydi(id uint64, dugumler []uint32) []byte {
 	b := make([]byte, katalogBaslik+4*len(dugumler))
@@ -52,16 +69,16 @@ func katalogKaydi(id uint64, dugumler []uint32) []byte {
 
 // KatalogAc, katalog.log'u açar (yoksa oluşturur) ve kayıtları belleğe yükler.
 func KatalogAc(klasor string) (*Katalog, error) {
-	if err := os.MkdirAll(klasor, 0o755); err != nil {
+	if err := os.MkdirAll(klasor, 0o755); err != nil { //Klasör yoksa oluşturur
 		return nil, err
 	}
-	yol := filepath.Join(klasor, "katalog.log")
-	f, err := os.OpenFile(yol, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o644)
+	yol := filepath.Join(klasor, "katalog.log")                          // Dosya yolunu hazırlar: klasor/katalog.log
+	f, err := os.OpenFile(yol, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o644) // Dosyayı Açar (O_RDWR oku ve yaz, O_CREATE yoksa oluştur, O_APPEND hep sona ekle)
 	if err != nil {
 		return nil, err
 	}
-	k := &Katalog{dosya: f, kayitlar: map[uint64][]uint32{}, bekleyen: map[uint64]bool{}}
-	if err := k.kurtar(); err != nil {
+	k := &Katalog{dosya: f, kayitlar: map[uint64][]uint32{}, bekleyen: map[uint64]bool{}} //Boş sözlüklerle masayı kurar
+	if err := k.kurtar(); err != nil {                                                    // kurtar() ile defteri okur, sözlüğü doldurur.
 		f.Close()
 		return nil, fmt.Errorf("katalog kurtarılamadı: %w", err)
 	}
@@ -76,7 +93,7 @@ func KatalogAc(klasor string) (*Katalog, error) {
 		f.Close()
 		return nil, err
 	}
-	return k, nil
+	return k, nil // Hazır kataloğu geri verir
 }
 
 // kurtar, dosyayı baştan okur ve sondaki yarım ya da bozuk kısmı keser.
@@ -85,19 +102,19 @@ func (k *Katalog) kurtar() error {
 	if err != nil {
 		return err
 	}
-	ofset := 0
-	for len(b)-ofset >= katalogBaslik {
+	ofset := 0                          //ofset satırı takip eden parmak gibidir
+	for len(b)-ofset >= katalogBaslik { // Geriye en az 16 bayt (bir başlık) kaldı mı? Cevap hayırsa: Döngü biter
 		adet := int(binary.LittleEndian.Uint32(b[ofset+8:]))
-		if adet < 1 || adet > maksKopya {
-			break
+		if adet < 1 || adet > maksKopya { // Düğüm sayısı mantıklı mı (1-64)?
+			break // Cevap hayırsa break
 		}
 		son := ofset + katalogBaslik + 4*adet
-		if son > len(b) {
-			break // yarım kayıt
+		if son > len(b) { // Kaydın tamamı dosyada var mı
+			break // Cevap hayırsa: yarım kayıt
 		}
 		kayit := b[ofset:son]
-		if binary.LittleEndian.Uint32(kayit[12:]) != katalogCRC(kayit) {
-			break // bozuk kayıt
+		if binary.LittleEndian.Uint32(kayit[12:]) != katalogCRC(kayit) { //CRC tutuyor mu
+			break // Cevap hayırsa: bozuk kayıt
 		}
 		dugumler := make([]uint32, adet)
 		for i := range dugumler {
@@ -106,14 +123,14 @@ func (k *Katalog) kurtar() error {
 		k.kayitlar[binary.LittleEndian.Uint64(kayit)] = dugumler
 		ofset = son
 	}
-	if ofset < len(b) {
+	if ofset < len(b) { //bu if bloğunda: Parmak dosyanın sonunda değilse gerisi bozuktur. Truncate(48) dosyayı 48. bayttan keser.
 		log.Printf("katalog: sondaki %d bozuk bayt kesiliyor", len(b)-ofset)
 		if err := k.dosya.Truncate(int64(ofset)); err != nil {
 			return err
 		}
 	}
-	k.boy = int64(ofset)
-	return k.dosya.Sync()
+	k.boy = int64(ofset)  // boy=48, yani yeni kayıt buradan devam edecek.
+	return k.dosya.Sync() // fsync ile kesme işlemini de kalıcı yapar.
 }
 
 //2.BÖLÜM: ID AYIRMA

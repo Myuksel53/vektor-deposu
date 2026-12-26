@@ -66,35 +66,3 @@ var (
 // Düğümlerin listesi ve onlara gRPC istemcisi kume.go'dadır:
 // kume.CanliUyeler(), kume.Uye(id), kume.Istemci(id).
 
-type ShardYerlesim struct {
-	kume  *Kume
-	kopya int    // R
-	veri  string // katalog.log'un klasörü
-	// TODO: katalog, shard haritası, kilitler...
-}
-
-// YeniShardYerlesim, katalogu diskten yükleyip yerleşimi hazırlamaktadır.
-func YeniShardYerlesim(kume *Kume, kopya int, veri string) (*ShardYerlesim, error) {
-	// TODO
-	return nil, ErrYapilmadi
-}
-
-func (y *ShardYerlesim) Ekle(ctx context.Context, id uint64, metin string, v []byte) error {
-	// TODO
-	return ErrYapilmadi
-}
-
-func (y *ShardYerlesim) Getir(ctx context.Context, id uint64) (string, error) {
-	// TODO
-	return "", ErrYapilmadi
-}
-
-func (y *ShardYerlesim) Sor(ctx context.Context, v []byte, k int) ([]vektor.Sonuc, int, int, error) {
-	// TODO
-	return nil, 0, 0, ErrYapilmadi
-}
-
-func (y *ShardYerlesim) Toplam() int {
-	// TODO
-	return 0
-}

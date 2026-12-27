@@ -93,3 +93,14 @@ func TestDiskDepoAra(t *testing.T) {
 	defer d.Kapat()
 	kontrol(d)
 }
+
+// Geçersiz girdide Tara çökmemeli, boş dönmeli.
+func TestTaraGecersizGirdi(t *testing.T) {
+	e := &VektorEsleme{esleme: make([]byte, kayitBoyu), adet: 1}
+	if s := e.Tara(make([]float32, vektor.Boyut), 0); s != nil {
+		t.Fatalf("k=0: boş sonuç bekleniyordu, %v geldi", s)
+	}
+	if s := e.Tara(make([]float32, 3), 5); s != nil {
+		t.Fatalf("kısa sorgu: boş sonuç bekleniyordu, %v geldi", s)
+	}
+}

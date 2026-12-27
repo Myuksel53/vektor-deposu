@@ -31,7 +31,11 @@ func main() {
 	if _, err := f.ReadAt(b, 12345*(8+vektor.Bayt)+8); err != nil {
 		panic(err)
 	}
-	sorgu, _ := vektor.Coz(b)
+	// Coz, 1536 baytı 384 tane float32 sayıya çevirir. Bayt sayısı yanlışsa hata döner.
+	sorgu, err := vektor.Coz(b)
+	if err != nil {
+		panic(err) // sorgu yoksa ölçüm anlamsız olur: burada dur ve nedenini yaz
+	}
 	for j := range sorgu {
 		sorgu[j] += 0.001
 	}

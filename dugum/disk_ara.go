@@ -6,6 +6,7 @@ package dugum
 
 import (
 	"encoding/binary" // LittleEndian: baytları sayıya çevirmek
+	"log"             // Printf
 	"math"            // Float32frombits
 	"os"              // File
 	"sync"            // RWMutex
@@ -69,10 +70,13 @@ func (e *VektorEsleme) Buyut(yeniAdet int) error {
 		if err != nil {
 			return err // eski eşleme hâlâ sağlam, aramalar devam eder
 		}
-		if e.esleme != nil {
-			syscall.Munmap(e.esleme) // eski pencereyi kapat
+		eski := e.esleme
+		e.esleme = m // önce yeni pencereye geç
+		if eski != nil {
+			if err := syscall.Munmap(eski); err != nil { // eski pencereyi kapat
+				log.Printf("eski eşleme kaldırılamadı: %v", err)
+			}
 		}
-		e.esleme = m
 	}
 	e.adet = yeniAdet // artık Tara yeni kayıtları da görür
 	return nil
@@ -81,6 +85,9 @@ func (e *VektorEsleme) Buyut(yeniAdet int) error {
 // Tara, sorguya en yakın k kaydın id ve skorunu döndürür. Metin boştur;
 // metni DiskDepo.Ara metin.dat'tan okuyup doldurur.
 func (e *VektorEsleme) Tara(sorgu []float32, k int) []vektor.Sonuc {
+	if k <= 0 || len(sorgu) != vektor.Boyut { // geçersiz istek: arama yapma
+		return nil
+	}
 	e.mu.RLock() // okuma kilidi: aramalar aynı anda olabilir, Buyut beklesin
 	defer e.mu.RUnlock()
 

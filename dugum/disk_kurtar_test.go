@@ -188,3 +188,86 @@ func TestKurtarYarimMetinKaydi(t *testing.T) {
 	}
 }
 
+// TestKurtarMetinFazlaVektorEksik, Kaydet'in metin.dat'a yazıp vektor.dat'a yazamadan
+// öldüğü durumu taklit eder (yazma sırası: metin → fsync → vektör → fsync). Bu kayıt için
+// istemciye OK denmemiştir. kurtar iki dosyanın ortak kısmını (n = min) tutmalı,
+// fazla metin kaydını kesmelidir.
+func TestKurtarMetinFazlaVektorEksik(t *testing.T) {
+	klasor := t.TempDir()
+
+	// 1. Hazırlık: 5 kayıt yaz ve depoyu düzgünce kapat
+	d, err := AcDiskDepo(klasor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id := uint64(1); id <= 5; id++ {
+		if err := d.Kaydet(id, fmt.Sprintf("metin-%d", id), testVektoru(float32(id))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.Kapat(); err != nil {
+		t.Fatal(err)
+	}
+	vektorOnce := dosyaBoyu(t, klasor, "vektor.dat")
+	if vektorOnce != 5*vektorKayitBoyu {
+		t.Fatalf("vektor.dat boyu %d, %d bekleniyordu", vektorOnce, 5*vektorKayitBoyu)
+	}
+
+	// 2. 5. kaydın vektörünü sil: vektor.dat'ın son 1544 baytını kes.
+	// Artık metin.dat'ta 5, vektor.dat'ta 4 kayıt var.
+	if err := os.Truncate(filepath.Join(klasor, "vektor.dat"), vektorOnce-vektorKayitBoyu); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Aç: kurtar fazla metin kaydını kesmeli
+	d2, err := AcDiskDepo(klasor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d2.Kapat()
+
+	// 4. Kontroller
+	// 4a. metin.dat 4 kayıt boyunda olmalı (5. kayıt kesildi). "metin-1".."metin-5" aynı
+	// uzunlukta olduğu için her kaydın boyu: başlık + 7 bayt metin
+	kayitMetinBoyu := int64(baslikBoyu + len("metin-1"))
+	if s := dosyaBoyu(t, klasor, "metin.dat"); s != 4*kayitMetinBoyu {
+		t.Errorf("metin.dat boyu %d, 4 kayıt için %d bekleniyordu", s, 4*kayitMetinBoyu)
+	}
+	// 4b. vektor.dat zaten 4 tam kayıttı, aynen kalmalı
+	if s := dosyaBoyu(t, klasor, "vektor.dat"); s != 4*vektorKayitBoyu {
+		t.Errorf("vektor.dat boyu %d, %d bekleniyordu", s, 4*vektorKayitBoyu)
+	}
+	// 4c. Harita 4 kaydı bilmeli
+	if d2.Sayi() != 4 {
+		t.Fatalf("Sayi() = %d, 4 bekleniyordu", d2.Sayi())
+	}
+	// 4d. İlk 4 kayıt okunabilmeli
+	for id := uint64(1); id <= 4; id++ {
+		metin, bulundu, err := d2.Getir(id)
+		if err != nil {
+			t.Fatalf("Getir(%d): %v", id, err)
+		}
+		if !bulundu || metin != fmt.Sprintf("metin-%d", id) {
+			t.Errorf("Getir(%d) = %q, %v; metin-%d, true bekleniyordu", id, metin, bulundu, id)
+		}
+	}
+	// 4e. 5. kayıt (vektörü olmayan) yok sayılmış olmalı
+	if _, bulundu, _ := d2.Getir(5); bulundu {
+		t.Error("vektörü olmayan 5. kayıt haritada olmamalıydı")
+	}
+	// 4f. Koordinatör aynı id'yi tekrar gönderirse (zaman aşımı sonrası yeniden deneme)
+	// yeniden yazılabilmeli ve iki dosya yeniden eşit olmalı
+	if err := d2.Kaydet(5, "metin-5", testVektoru(5)); err != nil {
+		t.Fatal(err)
+	}
+	if metin, bulundu, err := d2.Getir(5); err != nil || !bulundu || metin != "metin-5" {
+		t.Errorf("yeniden yazılan kayıt okunamadı: %q, %v, %v", metin, bulundu, err)
+	}
+	if d2.Sayi() != 5 {
+		t.Errorf("Sayi() = %d, 5 bekleniyordu", d2.Sayi())
+	}
+	if s := dosyaBoyu(t, klasor, "vektor.dat"); s != 5*vektorKayitBoyu {
+		t.Errorf("yeniden yazmadan sonra vektor.dat boyu %d, %d bekleniyordu", s, 5*vektorKayitBoyu)
+	}
+}
+

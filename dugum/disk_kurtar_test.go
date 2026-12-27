@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"vektordeposu/vektor"
 )
 
 // dosyaBoyu, klasördeki dosyanın şu anki boyunu bayt olarak döndürür.
@@ -268,6 +270,99 @@ func TestKurtarMetinFazlaVektorEksik(t *testing.T) {
 	}
 	if s := dosyaBoyu(t, klasor, "vektor.dat"); s != 5*vektorKayitBoyu {
 		t.Errorf("yeniden yazmadan sonra vektor.dat boyu %d, %d bekleniyordu", s, 5*vektorKayitBoyu)
+	}
+}
+
+// TestKurtarYarimVektorKaydi, vektor.dat'a yazma sırasında ölen bir düğümü taklit eder:
+// metin.dat tam (5 kayıt), vektor.dat'ın sonunda ise 1544 bayttan kısa yarım bir kayıt var.
+// kurtar yarım vektörü kesmeli; eşleme (mmap) yarım kaydı hiç görmemelidir.
+func TestKurtarYarimVektorKaydi(t *testing.T) {
+	klasor := t.TempDir()
+
+	// 1. Hazırlık: 5 kayıt yaz ve depoyu düzgünce kapat
+	d, err := AcDiskDepo(klasor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id := uint64(1); id <= 5; id++ {
+		if err := d.Kaydet(id, fmt.Sprintf("metin-%d", id), testVektoru(float32(id))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.Kapat(); err != nil {
+		t.Fatal(err)
+	}
+	metinOnce := dosyaBoyu(t, klasor, "metin.dat")
+	vektorOnce := dosyaBoyu(t, klasor, "vektor.dat")
+
+	// 2. Yarım vektör kaydı ekle: kaydın yalnızca ilk yarısı (772 bayt) yazılmış gibi.
+	// İlk 8 bayt id (6), kalanı vektörün başlangıcı.
+	yarim := make([]byte, vektorKayitBoyu/2)
+	binary.LittleEndian.PutUint64(yarim[0:8], 6)
+	f, err := os.OpenFile(filepath.Join(klasor, "vektor.dat"), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(yarim); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if s := dosyaBoyu(t, klasor, "vektor.dat"); s != vektorOnce+int64(len(yarim)) {
+		t.Fatalf("hazırlık hatası: vektor.dat boyu %d, %d bekleniyordu", s, vektorOnce+int64(len(yarim)))
+	}
+
+	// 3. Aç: kurtar yarım vektörü kesmeli
+	d2, err := AcDiskDepo(klasor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d2.Kapat()
+
+	// 4. Kontroller
+	// 4a. vektor.dat yarım kayıt eklenmeden önceki boya dönmüş olmalı (5 tam kayıt)
+	if s := dosyaBoyu(t, klasor, "vektor.dat"); s != vektorOnce {
+		t.Errorf("vektor.dat boyu %d, yarım kayıt kesilince %d bekleniyordu", s, vektorOnce)
+	}
+	// 4b. metin.dat'a dokunulmamış olmalı (5 kaydın hepsi sağlam)
+	if s := dosyaBoyu(t, klasor, "metin.dat"); s != metinOnce {
+		t.Errorf("metin.dat boyu değişti: önce %d, sonra %d", metinOnce, s)
+	}
+	// 4c. Harita 5 kaydı bilmeli ve hepsi okunabilmeli
+	if d2.Sayi() != 5 {
+		t.Fatalf("Sayi() = %d, 5 bekleniyordu", d2.Sayi())
+	}
+	for id := uint64(1); id <= 5; id++ {
+		metin, bulundu, err := d2.Getir(id)
+		if err != nil {
+			t.Fatalf("Getir(%d): %v", id, err)
+		}
+		if !bulundu || metin != fmt.Sprintf("metin-%d", id) {
+			t.Errorf("Getir(%d) = %q, %v; metin-%d, true bekleniyordu", id, metin, bulundu, id)
+		}
+	}
+	// 4d. Eşleme yarım kaydı görmemeli: k büyük de olsa Ara yalnızca 5 sonuç döndürmeli
+	sorgu := make([]float32, vektor.Boyut)
+	for i := range sorgu {
+		sorgu[i] = 1
+	}
+	sonuc, err := d2.Ara(sorgu, 10)
+	if err != nil {
+		t.Fatalf("Ara: %v", err)
+	}
+	if len(sonuc) != 5 {
+		t.Errorf("Ara %d sonuç döndürdü, 5 bekleniyordu (yarım vektör görünmemeli)", len(sonuc))
+	}
+	// 4e. Açılıştan sonra yazma kaldığı yerden devam etmeli: id 6 normal yazılıp okunmalı
+	if err := d2.Kaydet(6, "metin-6", testVektoru(6)); err != nil {
+		t.Fatal(err)
+	}
+	if metin, bulundu, err := d2.Getir(6); err != nil || !bulundu || metin != "metin-6" {
+		t.Errorf("yeni kayıt okunamadı: %q, %v, %v", metin, bulundu, err)
+	}
+	if s := dosyaBoyu(t, klasor, "vektor.dat"); s != 6*vektorKayitBoyu {
+		t.Errorf("yeni kayıttan sonra vektor.dat boyu %d, %d bekleniyordu", s, 6*vektorKayitBoyu)
 	}
 }
 

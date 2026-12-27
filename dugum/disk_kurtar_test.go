@@ -366,3 +366,196 @@ func TestKurtarYarimVektorKaydi(t *testing.T) {
 	}
 }
 
+// TestKurtarCRCBozuk, metin.dat'ın ortasındaki bir kaydın bozulduğu durumu sınar (disk arızası,
+// bit çürümesi). kurtar dosyayı baştan tarar ve CRC'si tutmayan ilk kayıtta durur; o kayıttan
+// sonrası, sağlam olsa bile, kesilir. Çünkü bozuk kaydın uzunluğuna güvenilemez: sonraki
+// kaydın nerede başladığı bilinmez. Bu tek kopyalı düğümde veri kaybıdır; kümede R=2 ile
+// aynı kayıtlar başka düğümde de durduğu için sistem düzeyinde kayıp olmaz.
+func TestKurtarCRCBozuk(t *testing.T) {
+	klasor := t.TempDir()
+
+	// 1. Hazırlık: 5 kayıt yaz ve depoyu düzgünce kapat
+	d, err := AcDiskDepo(klasor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id := uint64(1); id <= 5; id++ {
+		if err := d.Kaydet(id, fmt.Sprintf("metin-%d", id), testVektoru(float32(id))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.Kapat(); err != nil {
+		t.Fatal(err)
+	}
+	metinOnce := dosyaBoyu(t, klasor, "metin.dat")
+
+	// 2. 3. kaydın metninin ilk baytını boz. Her kayıt başlık + 7 bayt metin ("metin-N").
+	// 3. kayıt, 2 kaydın hemen arkasında başlar; metni 16 bayt başlıktan sonra gelir.
+	kayitMetinBoyu := int64(baslikBoyu + len("metin-1"))
+	bozukOfset := 2*kayitMetinBoyu + baslikBoyu
+	f, err := os.OpenFile(filepath.Join(klasor, "metin.dat"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b [1]byte
+	if _, err := f.ReadAt(b[:], bozukOfset); err != nil {
+		t.Fatal(err)
+	}
+	b[0] ^= 0xFF // bütün bitleri çevir: CRC mutlaka tutmaz
+	if _, err := f.WriteAt(b[:], bozukOfset); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if s := dosyaBoyu(t, klasor, "metin.dat"); s != metinOnce {
+		t.Fatalf("hazırlık hatası: bozma dosya boyunu değiştirdi (%d, %d)", s, metinOnce)
+	}
+
+	// 3. Aç: kurtar 3. kayıtta durup oradan sonrasını kesmeli
+	d2, err := AcDiskDepo(klasor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d2.Kapat()
+
+	// 4. Kontroller
+	// 4a. metin.dat yalnızca ilk 2 sağlam kaydı tutmalı
+	if s := dosyaBoyu(t, klasor, "metin.dat"); s != 2*kayitMetinBoyu {
+		t.Errorf("metin.dat boyu %d, 2 kayıt için %d bekleniyordu", s, 2*kayitMetinBoyu)
+	}
+	// 4b. vektor.dat da aynı 2 kayda eşitlenmeli
+	if s := dosyaBoyu(t, klasor, "vektor.dat"); s != 2*vektorKayitBoyu {
+		t.Errorf("vektor.dat boyu %d, %d bekleniyordu", s, 2*vektorKayitBoyu)
+	}
+	// 4c. Harita 2 kaydı bilmeli; 1 ve 2 okunabilmeli
+	if d2.Sayi() != 2 {
+		t.Fatalf("Sayi() = %d, 2 bekleniyordu", d2.Sayi())
+	}
+	for id := uint64(1); id <= 2; id++ {
+		metin, bulundu, err := d2.Getir(id)
+		if err != nil {
+			t.Fatalf("Getir(%d): %v", id, err)
+		}
+		if !bulundu || metin != fmt.Sprintf("metin-%d", id) {
+			t.Errorf("Getir(%d) = %q, %v; metin-%d, true bekleniyordu", id, metin, bulundu, id)
+		}
+	}
+	// 4d. Bozuk kayıt (3) ve ondan sonraki sağlam kayıtlar (4, 5) yok sayılmış olmalı
+	for id := uint64(3); id <= 5; id++ {
+		if _, bulundu, _ := d2.Getir(id); bulundu {
+			t.Errorf("id %d haritada olmamalıydı (bozuk kayıttan sonrası kesilir)", id)
+		}
+	}
+	// 4e. Eşleme (mmap) yalnızca 2 kaydı görmeli
+	sorgu := make([]float32, vektor.Boyut)
+	for i := range sorgu {
+		sorgu[i] = 1
+	}
+	sonuc, err := d2.Ara(sorgu, 10)
+	if err != nil {
+		t.Fatalf("Ara: %v", err)
+	}
+	if len(sonuc) != 2 {
+		t.Errorf("Ara %d sonuç döndürdü, 2 bekleniyordu", len(sonuc))
+	}
+	// 4f. Kesilen id'ler yeniden yazılabilmeli (koordinatör yeniden dener)
+	if err := d2.Kaydet(3, "metin-3", testVektoru(3)); err != nil {
+		t.Fatal(err)
+	}
+	if metin, bulundu, err := d2.Getir(3); err != nil || !bulundu || metin != "metin-3" {
+		t.Errorf("yeniden yazılan kayıt okunamadı: %q, %v, %v", metin, bulundu, err)
+	}
+	if d2.Sayi() != 3 {
+		t.Errorf("Sayi() = %d, 3 bekleniyordu", d2.Sayi())
+	}
+}
+
+// TestKurtarSacmaUzunluk, başlıktaki uzunluk alanının geçersiz olduğu durumu sınar: 0 (boş metin
+// kaydedilmez) ve enFazlaMetin'den büyük (16 MB). Bu alan bozuk bir başlığın işaretidir.
+// Korumanın amacı, bozuk uzunluğa güvenip gigabaytlarca bellek ayırmamaktır (make([]byte, uz)).
+// kurtar bu başlıkta durup kesmeli; önceki sağlam kayıtlar korunmalıdır.
+func TestKurtarSacmaUzunluk(t *testing.T) {
+	durumlar := []struct {
+		ad string
+		uz uint32
+	}{
+		{"uzunluk 0", 0},
+		{"uzunluk enFazlaMetin+1", enFazlaMetin + 1},
+	}
+	for _, c := range durumlar {
+		t.Run(c.ad, func(t *testing.T) {
+			klasor := t.TempDir()
+
+			// 1. Hazırlık: 5 kayıt yaz ve depoyu düzgünce kapat
+			d, err := AcDiskDepo(klasor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for id := uint64(1); id <= 5; id++ {
+				if err := d.Kaydet(id, fmt.Sprintf("metin-%d", id), testVektoru(float32(id))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := d.Kapat(); err != nil {
+				t.Fatal(err)
+			}
+			metinOnce := dosyaBoyu(t, klasor, "metin.dat")
+			vektorOnce := dosyaBoyu(t, klasor, "vektor.dat")
+
+			// 2. Sonuna geçersiz uzunluklu bir başlık ekle (16 bayt, arkasında metin yok)
+			f, err := os.OpenFile(filepath.Join(klasor, "metin.dat"), os.O_WRONLY|os.O_APPEND, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var baslik [baslikBoyu]byte
+			binary.LittleEndian.PutUint64(baslik[0:8], 6)
+			binary.LittleEndian.PutUint32(baslik[8:12], c.uz)
+			binary.LittleEndian.PutUint32(baslik[12:16], 0)
+			if _, err := f.Write(baslik[:]); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// 3. Aç: kurtar bu başlıkta durup kesmeli
+			d2, err := AcDiskDepo(klasor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d2.Kapat()
+
+			// 4. Kontroller
+			if s := dosyaBoyu(t, klasor, "metin.dat"); s != metinOnce {
+				t.Errorf("metin.dat boyu %d, geçersiz başlık kesilince %d bekleniyordu", s, metinOnce)
+			}
+			if s := dosyaBoyu(t, klasor, "vektor.dat"); s != vektorOnce {
+				t.Errorf("vektor.dat boyu değişti: önce %d, sonra %d", vektorOnce, s)
+			}
+			if d2.Sayi() != 5 {
+				t.Fatalf("Sayi() = %d, 5 bekleniyordu", d2.Sayi())
+			}
+			for id := uint64(1); id <= 5; id++ {
+				metin, bulundu, err := d2.Getir(id)
+				if err != nil {
+					t.Fatalf("Getir(%d): %v", id, err)
+				}
+				if !bulundu || metin != fmt.Sprintf("metin-%d", id) {
+					t.Errorf("Getir(%d) = %q, %v; metin-%d, true bekleniyordu", id, metin, bulundu, id)
+				}
+			}
+			if _, bulundu, _ := d2.Getir(6); bulundu {
+				t.Error("geçersiz başlığın id'si (6) haritada olmamalıydı")
+			}
+			// Açılıştan sonra id 6 normal yazılabilmeli
+			if err := d2.Kaydet(6, "metin-6", testVektoru(6)); err != nil {
+				t.Fatal(err)
+			}
+			if metin, bulundu, err := d2.Getir(6); err != nil || !bulundu || metin != "metin-6" {
+				t.Errorf("yeni kayıt okunamadı: %q, %v, %v", metin, bulundu, err)
+			}
+		})
+	}
+}
+

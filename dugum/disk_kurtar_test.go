@@ -1,6 +1,7 @@
 package dugum
 
 import (
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -98,6 +99,92 @@ func TestKurtarTemizAcilis(t *testing.T) {
 	// eski kayıt, yeni yazmadan sonra da bozulmamış olmalı
 	if metin, _, _ := d2.Getir(1); metin != "metin-1" {
 		t.Errorf("Getir(1) yeni yazmadan sonra bozuldu: %q", metin)
+	}
+}
+
+// TestKurtarYarimMetinKaydi, metin.dat'a yazma sırasında kill -9 ile ölen bir düğümü taklit eder:
+// dosyanın sonunda başlığı tam ama metni kesik bir kayıt vardır. kurtar bu yarım kaydı
+// kesmeli, önceki 5 sağlam kaydı korumalı ve yazmaya kaldığı yerden devam etmelidir.
+func TestKurtarYarimMetinKaydi(t *testing.T) {
+	klasor := t.TempDir()
+
+	// 1. Hazırlık: 5 kayıt yaz ve depoyu düzgünce kapat
+	d, err := AcDiskDepo(klasor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id := uint64(1); id <= 5; id++ {
+		if err := d.Kaydet(id, fmt.Sprintf("metin-%d", id), testVektoru(float32(id))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.Kapat(); err != nil {
+		t.Fatal(err)
+	}
+	metinOnce := dosyaBoyu(t, klasor, "metin.dat") // sağlam 5 kaydın boyu
+	vektorOnce := dosyaBoyu(t, klasor, "vektor.dat")
+
+	// 2. Yarım kayıt ekle: başlık tam (16 bayt), "20 bayt metin geliyor" diyor,
+	// ama dosyada yalnızca 5 bayt metin var (write'ın ortasında ölünmüş gibi)
+	f, err := os.OpenFile(filepath.Join(klasor, "metin.dat"), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var baslik [baslikBoyu]byte
+	binary.LittleEndian.PutUint64(baslik[0:8], 6)            // id
+	binary.LittleEndian.PutUint32(baslik[8:12], 20)          // uzunluk: 20 bayt metin gelecek
+	binary.LittleEndian.PutUint32(baslik[12:16], 0x12345678) // crc (metin eksik, önemli değil)
+	yarim := append(baslik[:], []byte("yarim")...)           // yalnızca 5 bayt metin
+	if _, err := f.Write(yarim); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if s := dosyaBoyu(t, klasor, "metin.dat"); s != metinOnce+int64(len(yarim)) {
+		t.Fatalf("hazırlık hatası: metin.dat boyu %d, %d bekleniyordu", s, metinOnce+int64(len(yarim)))
+	}
+
+	// 3. Aç: kurtar yarım kaydı bulup kesmeli
+	d2, err := AcDiskDepo(klasor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d2.Kapat()
+
+	// 4. Kontroller
+	// 4a. metin.dat yarım kaydın eklenmesinden önceki boya dönmüş olmalı
+	if s := dosyaBoyu(t, klasor, "metin.dat"); s != metinOnce {
+		t.Errorf("metin.dat boyu %d, yarım kayıt kesilince %d bekleniyordu", s, metinOnce)
+	}
+	// 4b. vektor.dat'a dokunulmamış olmalı (zaten 5 tam kayıt vardı)
+	if s := dosyaBoyu(t, klasor, "vektor.dat"); s != vektorOnce {
+		t.Errorf("vektor.dat boyu değişti: önce %d, sonra %d", vektorOnce, s)
+	}
+	// 4c. Harita yalnızca 5 sağlam kaydı bilmeli
+	if d2.Sayi() != 5 {
+		t.Fatalf("Sayi() = %d, 5 bekleniyordu", d2.Sayi())
+	}
+	// 4d. 5 sağlam kayıt okunabilmeli
+	for id := uint64(1); id <= 5; id++ {
+		metin, bulundu, err := d2.Getir(id)
+		if err != nil {
+			t.Fatalf("Getir(%d): %v", id, err)
+		}
+		if !bulundu || metin != fmt.Sprintf("metin-%d", id) {
+			t.Errorf("Getir(%d) = %q, %v; metin-%d, true bekleniyordu", id, metin, bulundu, id)
+		}
+	}
+	// 4e. Yarım kayıt (id 6) yok sayılmış olmalı
+	if _, bulundu, _ := d2.Getir(6); bulundu {
+		t.Error("yarım kaydın id'si (6) haritada olmamalıydı")
+	}
+	// 4f. Açılıştan sonra id 6 normal şekilde yazılabilmeli ve okunabilmeli
+	if err := d2.Kaydet(6, "metin-6", testVektoru(6)); err != nil {
+		t.Fatal(err)
+	}
+	if metin, bulundu, err := d2.Getir(6); err != nil || !bulundu || metin != "metin-6" {
+		t.Errorf("yeni kayıt okunamadı: %q, %v, %v", metin, bulundu, err)
 	}
 }
 

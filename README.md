@@ -287,3 +287,20 @@ protoc --go_out=. --go_opt=module=vektordeposu --go-grpc_out=. --go-grpc_opt=mod
 ```
 
 Değişikliğin gerekçesi README'nize yazılmalıdır.
+
+## Görev B: Shard tasarımı ve T1 sonucu
+
+- 1024 shard var. id, splitmix64 ile karıştırılıp shard'a eşlenir; böylece ardışık id'ler de dengeli dağılır.
+- Her shard için canlı düğümler rendezvous hashing ile sıralanır, ilk R=2 düğüm seçilir. Bir düğüm ölünce sıradaki devreye girer.
+
+T1 (R=2, 5 düğüm, 10.000 ADD, 8 bağlantı, sahte-embedder): 10.000 OK, 41,12 sn, 243,2 ADD/sn.
+
+| Düğüm | Kayıt | Ortalamadan sapma |
+|---|---|---|
+| 1 | 4084 | +%2,1 |
+| 2 | 4132 | +%3,3 |
+| 3 | 3703 | -%7,4 |
+| 4 | 3938 | -%1,6 |
+| 5 | 4143 | +%3,6 |
+
+Ortalama = 10.000 × 2 / 5 = 4000. İzin verilen aralık 3200–4800. Bütün düğümler aralıkta, ölçüt sağlanıyor.

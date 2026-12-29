@@ -304,3 +304,10 @@ T1 (R=2, 5 düğüm, 10.000 ADD, 8 bağlantı, sahte-embedder): 10.000 OK, 41,12
 | 5 | 4143 | +%3,6 |
 
 Ortalama = 10.000 × 2 / 5 = 4000. İzin verilen aralık 3200–4800. Bütün düğümler aralıkta, ölçüt sağlanıyor.
+
+### Okuma ve arama (GET, ASK)
+
+- GET: katalogdan kaydın kopyaları bulunur. Önce canlı düğümler denenir (1 sn), biri cevap vermezse diğer kopyaya geçilir.
+- ASK: bütün canlı düğümlere paralel sorulur (2 sn). Cevap vermeyen atlanır, tekrar eden ve katalogda olmayan id'ler elenir, en iyi k sonuç döner (scatter-gather).
+- Kaydet zaman aşımı 3 sn'dir. Yeterli onay gelmezse sıradaki yedek düğüm denenir.
+- Sınırlama: ölen düğümdeki kayıtlar yeniden kopyalanmaz, tek kopya kalır.

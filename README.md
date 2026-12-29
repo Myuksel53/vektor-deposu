@@ -311,3 +311,17 @@ Ortalama = 10.000 × 2 / 5 = 4000. İzin verilen aralık 3200–4800. Bütün d�
 - ASK: bütün canlı düğümlere paralel sorulur (2 sn). Cevap vermeyen atlanır, tekrar eden ve katalogda olmayan id'ler elenir, en iyi k sonuç döner (scatter-gather).
 - Kaydet zaman aşımı 3 sn'dir. Yeterli onay gelmezse sıradaki yedek düğüm denenir.
 - Sınırlama: ölen düğümdeki kayıtlar yeniden kopyalanmaz, tek kopya kalır.
+
+### M4: ASK 10 süresi ve düğüm sayısı
+
+Ayarlar: KOPYA=1, DEPO=disk, sahte-embedder, düğüm başına yaklaşık 2000 kayıt.
+Makine: i7-12700H (20 iş parçacığı), WSL2 6.18 (3,8 GB bellek), Docker Desktop.
+Komutlar: `yuk ekle -n (düğüm×2000) -es 8`, sonra 3 kez `yuk sor -n 100 -k 10`.
+
+| Düğüm | Kayıt | ASK ort. (3 tekrar) | p95 (3 tekrar ort.) |
+|---|---|---|---|
+| 1 | 2000 | 1,16 ms | 1,54 ms |
+| 3 | 6000 | 1,15 ms | 1,46 ms |
+| 5 | 10000 | 1,69 ms | 2,07 ms |
+
+Yorum: 1'den 3 düğüme veri 3 katına çıktığı halde süre değişmedi; scatter-gather beklentiyi karşıladı. 5 düğümde süre yaklaşık %46 arttı. Olası nedenler: koordinatör en yavaş düğümü bekler; bu veri boyutunda arama çok kısa olduğundan ağ ve birleştirme maliyeti öne çıkar; bütün düğümler aynı makinede kaynak paylaşır. Bu nedenler ayrıca ölçülmedi.

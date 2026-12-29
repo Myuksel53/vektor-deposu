@@ -325,3 +325,99 @@ Komutlar: `yuk ekle -n (düğüm×2000) -es 8`, sonra 3 kez `yuk sor -n 100 -k 1
 | 5 | 10000 | 1,69 ms | 2,07 ms |
 
 Yorum: 1'den 3 düğüme veri 3 katına çıktığı halde süre değişmedi; scatter-gather beklentiyi karşıladı. 5 düğümde süre yaklaşık %46 arttı. Olası nedenler: koordinatör en yavaş düğümü bekler; bu veri boyutunda arama çok kısa olduğundan ağ ve birleştirme maliyeti öne çıkar; bütün düğümler aynı makinede kaynak paylaşır. Bu nedenler ayrıca ölçülmedi.
+
+## Görev B: Katalog ve koordinatör kurtarması (Üye 4)
+
+Kod: `koordinator/katalog.go`, test: `koordinator/katalog_test.go`.
+
+### katalog.log biçimi
+
+Dosya yalnızca sona ekleme ile yazılır (`O_APPEND`). Her kayıt bir id'nin hangi düğümlerde saklandığını tutar. Bütün sayılar little-endian'dır:
+
+```
+[id: uint64][adet: uint32][crc32: uint32][düğüm id: uint32 × adet]      (16 + 4 × adet bayt)
+```
+
+- `adet`, kaydın kaç düğümde olduğudur (R=2 için 2, kayıt 24 bayt).
+- `crc32`, kendisi dışındaki bütün baytların IEEE CRC32 değeridir (ilk 12 bayt + düğüm listesi).
+- Okurken `adet` 1–64 aralığında değilse kayıt bozuk sayılır. Böylece bozuk bir başlık "3 milyar düğüm" gibi bir sayıyla dosyanın dışını okutamaz.
+
+### ADD sırasında katalog
+
+1. `Ayir(id)`: id katalogda ya da şu an eklenmekte olanlar (`bekleyen`) arasındaysa `ErrVar` döner. İkisi tek kilit altında kontrol edildiği için aynı id ile aynı anda gelen iki ADD'den yalnızca biri geçer.
+2. R düğümden onay gelmezse `Iptal(id)` ile ayrılan id serbest bırakılır, id tekrar eklenebilir.
+3. `Kesinlestir(id, düğümler)`: kayıt dosyaya yazılır, ardından `fsync` yapılır. Ancak bundan sonra kayıt bellekteki haritaya girer ve istemciye `OK` döner. `write` ya da `fsync` hata verirse dosya son sağlam boya (`Truncate`) geri kesilir, yarım kayıt kalmaz.
+
+Katalog bellekte de bir harita (`id → düğümler`) olarak tutulur. GET ve ASK diski okumaz, yalnızca haritaya bakar.
+
+### Koordinatör açılışı (kill -9 sonrası)
+
+1. `katalog.log` baştan okunur. Her kaydın `adet` değeri, tam olup olmadığı ve CRC'si kontrol edilir, sağlam kayıtlar haritaya yüklenir.
+2. İlk bozuk ya da yarım kayıtta durulur, dosya son sağlam kaydın bittiği yerden `ftruncate` ile kesilir ve `fsync` yapılır. Yarım kalan kayıt istemciye hiç `OK` denmemiş bir ADD'dir, çünkü `OK` yalnızca `fsync`'ten sonra dönülür.
+3. Her açılışta klasör de `fsync` edilir. Böylece dosya ilk kez oluşturulduysa adı da diskte kalıcı olur.
+
+Shard haritası ayrıca diske yazılmaz. Haritanın "hangi düğümler" kısmı, rendezvous hashing ile canlı düğüm listesinden her seferinde aynı biçimde hesaplanır. Her kaydın gerçekte hangi düğümlere yazıldığı ise katalogda saklanır. Bu yüzden koordinatör yeniden açıldığında katalogu okuması yeterlidir. Düğüm listesi değişse bile eski kayıtlar katalogdaki düğümlerden okunur.
+
+Katalogda olmayan bir id (ör. düğüme yazılmış ama `OK` almamış yarım bir ADD) hiçbir cevapta görünmez: GET katalogda yoksa `NOT_FOUND` döner, ASK düğümlerden gelen sonuçlardan katalogda olmayanları atar.
+
+Birim testleri (`go test ./koordinator`):
+
+- `TestKatalogKurtarma`: sonuna yarım kayıt eklenmiş katalog yeniden açılınca sağlam kayıtlar duruyor, yarım kayıt kesiliyor.
+- `TestKatalogEszamanli`: aynı id'yi 100 goroutine aynı anda ayırmaya çalışınca yalnızca biri başarılı oluyor.
+
+## Test sonuçları: T2, T3, T4
+
+Komut: `bash scripts/cokme-testi.sh`. Script her testte kümeyi verileriyle silip (`docker compose down -v`) `sahte-embedder` ile sıfırdan kurar ve her test için `GECTI` ya da `KALDI` basar. Ayarlar: `DEPO=disk`, `YERLESIM=shard`, `KOPYA=2`, 5 düğüm.
+
+| Test | Ne yapılıyor | Sonuç |
+|---|---|---|
+| T2 | 10.000 ADD, ardından dugum-3 `kill -9`. Sonra 10.000 GET ve 20 sabit `ASK 10` | **GECTI**: 10.000 / 10.000 GET doğru metin; 20 sorgunun sonuçları çökmeden öncekiyle aynı |
+| T3 | 20.000 ADD sürerken dugum-5 `kill -9`, 3 sn sonra yeniden başlatma | **GECTI**: `OK` almış 20.000 id'nin 20.000'i GET ile okunabildi; düğüm günlüğünde panic yok |
+| T4 | 5.000 ADD, ardından koordinatör `kill -9` ve yeniden başlatma | **GECTI**: STATS `TOPLAM 5000`; 5.000 / 5.000 GET doğru metin; 100 yeni ADD `OK`; eski bir id tekrar eklenince `ERROR VAR` |
+
+T2'de çökmeden önceki dağılım (STATS):
+
+```
+DUGUM 1 172.18.0.2:7100 CANLI 4236
+DUGUM 2 172.18.0.6:7100 CANLI 4024
+DUGUM 3 172.18.0.5:7100 CANLI 3737
+DUGUM 4 172.18.0.4:7100 CANLI 3897
+DUGUM 5 172.18.0.7:7100 CANLI 4106
+TOPLAM 10000
+```
+
+Ortalama 10.000 × 2 / 5 = 4.000, izin verilen aralık 3.200–4.800. Bütün düğümler aralıkta.
+
+T2'de ASK sonuçları, aynı kümenin çökmeden önceki sonuçlarıyla karşılaştırılır. Kopyalardan biri her zaman canlı kaldığı için 4 düğüm kalsa da en iyi 10 sonuç değişmez.
+
+## M3: Kaydet ve Ara sırasında sistem çağrıları
+
+Makine: Intel i7-13620H (16 iş parçacığı), 15 GB bellek, Micron NVMe SSD, Ubuntu 24.04.3 (çekirdek 7.0), Linux üzerinde Docker 28.5 (Docker Desktop değil).
+
+Komut (3 tekrar, her tekrarda farklı `-ilk`):
+
+```bash
+bash scripts/strace-dugum.sh 1 sh -c "yuk ekle -n 2500 -es 1 -ilk 3000000 && yuk sor -n 100 -k 10 -es 1"
+```
+
+R=2 ve 5 düğüm olduğu için bir düğüm ADD'lerin yaklaşık %40'ını alır. Bu yüzden 2.500 ADD gönderildi; dugum-1'e düşen `Kaydet` sayısı STATS'taki kayıt sayısının artışından bulundu: 1030, 1020 ve 1010. ASK bütün düğümlere sorulduğu için 100 ASK, dugum-1'de 100 `Ara` demektir.
+
+| Sistem çağrısı | 1. tekrar | 2. tekrar | 3. tekrar | Açıklama |
+|---|---|---|---|---|
+| `fsync` | 2066 | 2040 | 2020 | Her `Kaydet`'te 2 tane: önce `metin.dat`, sonra `vektor.dat` (1030 × 2 = 2060) |
+| `write` | 5554 | 5480 | 5433 | Her `Kaydet`'te 2 dosya yazması (~2.060); kalanı gRPC cevaplarının sokete yazılması |
+| `pread64` | 2017 | 2018 | 2018 | Her `Ara` 10 sonuç döndürür; her sonucun metni `Getir` ile okunur, `Getir` 2 `pread` yapar (başlık + metin): 100 × 10 × 2 = 2.000 |
+| `read` | 6906 (3416 hata) | 6815 (3374 hata) | 6761 (3347 hata) | Soketten okuma. Hatalar `EAGAIN`: Go soketi veri kalmayana kadar okur, sonra `epoll` ile bekler |
+| `epoll_pwait` | 8556 | 8446 | 8451 | Go'nun ağ beklemesi (netpoller) |
+| `futex` | 16342 | 16010 | 15737 | Go çalışma zamanında goroutine'lerin uyutulup uyandırılması, kilitler |
+| `nanosleep` | 43228 | 42586 | 41086 | Go çalışma zamanının arka plan iş parçacığı (sysmon) ve kısa beklemeler |
+| `mmap` | 1 | 3 | 0 | 1. tekrardaki, `vektor.dat` eşlemesinin 64 MB'a büyütülmesi (`Buyut`). Sonraki kayıtlar bu alana sığdığı için yeni `mmap` gerekmedi |
+| **Toplam** | 85.033 | 83.727 | 81.837 | |
+
+Aynı ölçümde: ortalama 156 ADD/sn (153,6 / 158,0 / 156,9), ADD gecikmesi ortalama ~6,4 ms.
+
+Yorum:
+
+- `fsync` sayısı `Kaydet` sayısının tam 2 katıdır. Bu, 5.2'deki yazma sırasının (metin → `fsync` → vektör → `fsync` → onay) her kayıtta uygulandığını gösterir. ADD hızını da bu iki `fsync` sınırlar.
+- **Vektör taraması için hiç sistem çağrısı yoktur.** `vektor.dat` `mmap` ile eşlendiği için 100 `Ara`'nın her biri bütün vektörleri doğrudan bellekten okur. Sayfa önbellekte değilse bu bir page fault olarak çekirdeğe gider; `strace` page fault'ları göstermez. `Ara` sırasında görünen tek disk çağrısı metinleri okuyan `pread64`'tür.
+- Çağrıların çoğu (`futex`, `nanosleep`, `epoll_pwait`, `read`) ödevin kodundan değil, Go çalışma zamanından ve gRPC'den gelir.

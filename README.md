@@ -93,10 +93,36 @@ Shard haritası ayrıca diske yazılmaz. Haritanın "hangi düğümler" kısmı,
 
 Katalogda olmayan bir id (ör. düğüme yazılmış ama `OK` almamış yarım bir ADD) hiçbir cevapta görünmez: GET katalogda yoksa `NOT_FOUND` döner, ASK düğümlerden gelen sonuçlardan katalogda olmayanları atar.
 
-Birim testleri (`go test ./koordinator`):
+#### Neden bu tasarım?
 
-- `TestKatalogKurtarma`: sonuna yarım kayıt eklenmiş katalog yeniden açılınca sağlam kayıtlar duruyor, yarım kayıt kesiliyor.
-- `TestKatalogEszamanli`: aynı id'yi 100 goroutine aynı anda ayırmaya çalışınca yalnızca biri başarılı oluyor.
+- **CRC bütün kaydı korur.** Yalnızca düğüm listesini değil, id'yi ve `adet`'i de kapsar. Böylece başlığı bozulmuş bir kayıt yanlış bir id'yi kataloğa sokamaz.
+- **İlk bozuk kayıtta durulur.** Kayıt uzunluğu `adet`'ten hesaplandığı için bozuk bir kayıttan sonra nerede yeni kaydın başladığı güvenle bilinemez. Kesmeden devam etmek, arkasına eklenecek sağlam kayıtların da bir sonraki açılışta okunamamasına yol açardı.
+- **Haritaya `fsync`'ten sonra eklenir.** Kayıt bellekteki haritaya önce girseydi, GET ve ASK henüz kalıcı olmayan bir kaydı gösterebilirdi; çökme olursa bu kayıt kaybolurdu.
+- **İki ayrı kilit vardır.** `yazMu` dosyaya yazmayı, `mu` iki haritayı korur. `fsync` milisaniyeler sürdüğü için yazma sırasında yalnızca `yazMu` tutulur; GET, ASK ve STATS bu sırada `mu` ile haritayı okumaya devam eder.
+
+#### Bilinen sınırlar
+
+- `katalog.log` yalnızca büyür, sıkıştırılmaz. 24 baytlık kayıtla 1.000.000 kayıt yaklaşık 24 MB'tır ve açılışta tek seferde okunur.
+- Her ADD kendi `fsync`'ini yapar; eşzamanlı ADD'lerin tek `fsync`'te toplanması (grup commit, bonus) yapılmadı.
+- R onay toplanamayan bir ADD'nin bazı düğümlere yazdığı kayıt orada kalır. Katalogda olmadığı için hiçbir cevapta görünmez, yalnızca yer kaplar.
+
+#### Birim testleri
+
+`TestKatalogKurtarma`: sonuna yarım kayıt eklenmiş katalog yeniden açılınca sağlam kayıtlar duruyor, yarım kayıt kesiliyor.
+`TestKatalogEszamanli`: aynı id'yi 100 goroutine aynı anda ayırmaya çalışınca yalnızca biri başarılı oluyor.
+
+```bash
+docker run --rm -v "$PWD":/kod:ro -w /kod vektor-deposu-dugum go test -race -v -run Katalog ./koordinator
+```
+
+```
+=== RUN   TestKatalogKurtarma
+katalog: sondaki 20 bozuk bayt kesiliyor
+--- PASS: TestKatalogKurtarma
+=== RUN   TestKatalogEszamanli
+--- PASS: TestKatalogEszamanli
+PASS
+```
 
 ## 2. Kurulum ve çalıştırma
 
@@ -128,9 +154,13 @@ Elle komut yazmak için: `docker compose exec koordinator nc localhost 7000`. K�
 ### 2.3 Testleri çalıştırma
 
 ```bash
-bash scripts/cokme-testi.sh       # T2, T3, T4 (kümeyi verileriyle silip sıfırdan kurar)
-go test ./...                     # birim testleri
+bash scripts/cokme-testi.sh            # T2, T3, T4 (kümeyi verileriyle silip sıfırdan kurar)
+bash scripts/cokme-testi.sh t4         # yalnızca biri: t2, t3 ya da t4
+docker compose build dugum             # birim testleri için imaj (bilgisayarda Go gerekmez)
+docker run --rm -v "$PWD":/kod:ro -w /kod vektor-deposu-dugum go test -race ./...
 ```
+
+Çökme testleri depo türünü `.env`'deki `DEPO`'dan, yerleşimi `kume.conf`'taki `YERLESIM`'den alır. Bu README'deki sonuçlar `DEPO=disk` ve `YERLESIM=shard` ile alınmıştır.
 
 ### 2.4 Çok makineli çalıştırma (T6)
 
@@ -180,7 +210,7 @@ R=2 ve 5 düğüm olduğu için bir düğüm ADD'lerin yaklaşık %40'ını alı
 | `epoll_pwait` | 8556 | 8446 | 8451 | Go'nun ağ beklemesi (netpoller) |
 | `futex` | 16342 | 16010 | 15737 | Go çalışma zamanında goroutine'lerin uyutulup uyandırılması, kilitler |
 | `nanosleep` | 43228 | 42586 | 41086 | Go çalışma zamanının arka plan iş parçacığı (sysmon) ve kısa beklemeler |
-| `mmap` | 1 | 3 | 0 | 1. tekrardaki, `vektor.dat` eşlemesinin 64 MB'a büyütülmesi (`Buyut`). Sonraki kayıtlar bu alana sığdığı için yeni `mmap` gerekmedi |
+| `mmap` | 1 | 3 | 0 | `vektor.dat` eşlemesi ilk kayıtta 64 MB'a büyütülür (`Buyut`); ~1.000 kayıt (1,5 MB) bu alana sığdığı için ölçüm içinde yeniden büyütme gerekmez. 2. tekrardaki fazla çağrılar ayrıca izlenmedi; büyük olasılıkla Go çalışma zamanının kendi bellek ayırmasıdır |
 | **Toplam** | 85.033 | 83.727 | 81.837 | |
 
 Aynı ölçümde: ortalama 156 ADD/sn (153,6 / 158,0 / 156,9), ADD gecikmesi ortalama ~6,4 ms.
@@ -190,6 +220,7 @@ Yorum:
 - `fsync` sayısı `Kaydet` sayısının tam 2 katıdır. Bu, yazma sırasının (metin → `fsync` → vektör → `fsync` → onay) her kayıtta uygulandığını gösterir. ADD hızını da bu iki `fsync` sınırlar.
 - **Vektör taraması için hiç sistem çağrısı yoktur.** `vektor.dat` `mmap` ile eşlendiği için 100 `Ara`'nın her biri bütün vektörleri doğrudan bellekten okur. Sayfa önbellekte değilse bu bir page fault olarak çekirdeğe gider; `strace` page fault'ları göstermez. `Ara` sırasında görünen tek disk çağrısı metinleri okuyan `pread64`'tür.
 - Çağrıların çoğu (`futex`, `nanosleep`, `epoll_pwait`, `read`) ödevin kodundan değil, Go çalışma zamanından ve gRPC'den gelir.
+- Üç tekrarın sayıları birbirine yakındır (toplamda en fazla %4 fark). Farkın çoğu, dugum-1'e düşen `Kaydet` sayısının tekrardan tekrara değişmesinden (1030, 1020, 1010) ve zamanlamaya bağlı Go çalışma zamanı çağrılarından gelir.
 
 ### M4: ASK 10 süresi ve düğüm sayısı (Üye 3)
 
@@ -251,9 +282,13 @@ DUGUM 5 172.18.0.7:7100 CANLI 4106
 TOPLAM 10000
 ```
 
-Ortalama 10.000 × 2 / 5 = 4.000, izin verilen aralık 3.200–4.800. Bütün düğümler aralıkta.
+Bu dağılım da T1'deki ölçüte uyar (aralık 3.200–4.800).
 
-T2'de ASK sonuçları, aynı kümenin çökmeden önceki sonuçlarıyla karşılaştırılır. Her kaydın bir kopyası canlı kaldığı için 4 düğüm kalsa da en iyi 10 sonuç değişmez.
+T2'de ASK sonuçları, aynı kümenin çökmeden önceki sonuçlarıyla karşılaştırılır. Her kaydın bir kopyası canlı kaldığı için 4 düğüm kalsa da en iyi 10 sonuç değişmez. Script ayrıca çökmeden önce 20 sorgunun hepsinin 10 sonuç döndürdüğünü kontrol eder; ASK hiç çalışmasaydı "boş = boş" diye yanlışlıkla `GECTI` verilmez.
+
+T3'te istemciye `OK` dönmemiş ADD'ler sayılmaz: söz verilmeyen kayıtların kaybolması hata değildir. Bu çalıştırmada düğüm 3 saniye kapalı kalmasına rağmen 20.000 ADD'nin hepsi `OK` aldı, çünkü ölü düğümün yerine yedek düğüm seçildi (`shard_yerlesim.go`).
+
+T4 doğrudan katalogu sınar. Aynı test `YERLESIM=basit` ile (katalog yalnızca bellekte) `KALDI` verir: koordinatör yeniden başlayınca `TOPLAM 0` olur, 5.000 kaydın hiçbiri bulunamaz ve eski id 1 ikinci kez `OK` alır.
 
 ### T5: 1.000.000 vektörde arama (Üye 2)
 

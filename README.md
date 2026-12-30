@@ -287,3 +287,55 @@ protoc --go_out=. --go_opt=module=vektordeposu --go-grpc_out=. --go-grpc_opt=mod
 ```
 
 Değişikliğin gerekçesi README'nize yazılmalıdır.
+
+## Görev A: Yazma ve kurtarma (Üye 1)
+
+### M2: Saniyedeki `Kaydet` sayısı (`fsync`'li ve `fsync`'siz)
+
+**Ne ölçüldü?** 5 düğümlü kümeye (`R=2`, `DEPO=disk`, `YERLESIM=shard`) 8 eşzamanlı bağlantıyla 10.000 `ADD` gönderilmiş, saniyedeki `ADD` sayısı ve gecikme `yuk` aracıyla ölçülmüştür. Her `ADD`, iki düğümde `DiskDepo.Kaydet` çalıştırır. Ölçüm tek bir `Kaydet` çağrısını değil, koordinatör ve gRPC dahil bütün yazma yolunu kapsar.
+
+**Makine:** Apple M3 (8 çekirdek), 8 GB RAM, SSD (Apple Fabric), macOS 27.0.1, **Docker Desktop (macOS üzerinde Linux sanal makinesi)**. Doğrudan Linux değildir.
+
+**Komutlar** (her sürüm için ayrı proje adıyla, kümeler sırayla çalıştırılmıştır):
+
+```bash
+export DEPO=disk EMBEDDER=sahte-embedder
+docker compose -p m2fsyncli up --build -d koordinator dugum     # fsync'siz sürümde -p m2fsyncsiz
+sleep 15
+for i in 1 2 3; do
+  docker compose -p m2fsyncli exec -T koordinator yuk ekle -n 10000 -es 8 -ilk $((i*10000000))
+done
+docker compose -p m2fsyncli down -v
+```
+
+**`fsync`'siz sürüm nasıl elde edildi?** Teslim edilen koda dokunulmadı. Repo dışında geçici bir kopyada `dugum/disk.go` içindeki `ekle()` fonksiyonunun son satırı `return f.Sync()` yerine `return nil` yapılmış, kümesi ayrı proje adıyla derlenmiştir. Koordinatördeki `katalog.log` `fsync`'i bu kopyada da durmaktadır; yalnızca düğümün `metin.dat` ve `vektor.dat` yazımındaki `fsync` kaldırılmıştır. Teslim edilen kodda `fsync` vardır.
+
+**Sonuçlar** (3 tekrar, her tekrarda farklı id aralığı):
+
+| Tekrar | `fsync`'li (ADD/sn) | `fsync`'siz (ADD/sn) |
+|---|---|---|
+| 1 | 1654,2 | 3015,4 |
+| 2 | 1570,2 | 3000,7 |
+| 3 | 1670,1 | 3054,8 |
+| **Ortalama** | **1631,5** | **3023,6** |
+
+| | `fsync`'li | `fsync`'siz |
+|---|---|---|
+| Ortalama gecikme (ms) | 4,90 | 2,64 |
+| p99 gecikme (ms) | 10,52 | 3,96 |
+
+`fsync`'siz sürüm yaklaşık **1,85 kat** hızlıdır. `fsync`'li ölçüm ayrıca bir kez daha tekrarlanmış (1637,1 / 1819,8 / 1640,8 ADD/sn, ortalama 1699,2) ve ilk sonuca yakın çıkmıştır; ölçüm tekrarlanabilirdir. Bütün isteklerde cevap `OK` olmuştur (30.000/30.000).
+
+Ham çıktılar:
+
+![fsync'li ölçüm çıktısı](docs/m2-fsyncli.png)
+
+![fsync'siz ölçüm çıktısı](docs/m2-fsyncsiz.png)
+
+**Yorum.**
+
+*Fark neden bu kadar?* `fsync`'li sürümde her `Kaydet`, `metin.dat` ve `vektor.dat` için iki `fsync` bekler; istemciye cevap ancak veri depolama aygıtına yazıldıktan sonra döner. `fsync`'siz sürümde `write` verinin yalnızca işletim sisteminin sayfa önbelleğine girmesini bekler, bu çok daha kısa sürer. Gecikmenin ortalamada 4,90 ms'den 2,64 ms'ye düşmesi, aradaki farkın yaklaşık 2,3 ms olduğunu gösterir.
+
+*Fark neden "onlarca kat" değil?* Ölçüm yalnızca `fsync`'i değil, bütün küme yolunu ölçer: koordinatörün embedding çağrısı, shard seçimi, `R=2` kopyaya gRPC ile yazma ve katalogdaki `fsync` her iki sürümde de aynı süreyi tüketir. Ayrıca Docker Desktop'ta düğümlerin dosyaları bir Linux sanal makinesinin disk katmanındadır; bu katmanın `fsync`'i gerçek SSD'ye ne kadar ilettiğini bu ölçümle doğrulamadık. Doğrudan Linux üzerinde (Docker Engine) fark farklı çıkabilir. Bu yüzden sayılar bu makine ve bu kurulum için geçerlidir.
+
+*`fsync`'siz sürüm neden kabul edilemez?* `Kaydet`, istemciye `OK` döndüğünde "bu kayıt kalıcıdır" demiş olur. `fsync` olmadan `OK` döndüğünde veri hâlâ sayfa önbelleğindedir. Bu aşamada elektrik kesilirse ya da çekirdek çökerse kayıt diske hiç inmemiş olabilir; istemci ise kaydın alındığını sanmaktadır. Veri kaybı sessizdir. İkinci sorun yazma sırasıdır: tasarımımız önce `metin.dat`, sonra `vektor.dat` yazılması ve her adımdan sonra `fsync` ile sıranın sabitlenmesi üzerine kuruludur (kurtarma `n = min(metin kaydı, vektör kaydı)` kuralıyla bu sıraya güvenir). `fsync` yoksa işletim sistemi sayfaları diske istediği sırayla yazabilir; çökme sonrasında `vektor.dat` dosyası `metin.dat`'tan daha uzun, ama içinde yazılmamış (sıfırlarla dolu) bölgeler bulunan bir durumda kalabilir. `vektor.dat` kayıtlarında CRC yoktur; kurtarma yalnızca dosya boyuna ve `metin.dat`'taki kayıt sayısına bakar, bu yüzden böyle bozuk bir vektör kaydını fark edemez ve arama sonuçlarını sessizce bozar. Hız kazancı (yaklaşık 1,85 kat), bu güvenceyi kaybetmeyi haklı çıkarmaz.

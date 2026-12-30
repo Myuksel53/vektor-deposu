@@ -1,5 +1,68 @@
 ## Görev A: Yazma ve kurtarma (Üye 1)
 
+### Dosya biçimi ve `Kaydet` sırası (A1)
+
+Her düğüm kayıtları veri klasöründeki iki dosyada tutar; ikisine de yalnızca sona ekleme yapılır (`O_APPEND`):
+
+- `metin.dat`: `[id: uint64][uzunluk: uint32][crc32: uint32][metin]`, 16 bayt başlık ve ardından metin.
+- `vektor.dat`: `[id: uint64][384 × float32]`, her kayıt sabit **1544 bayt**.
+
+Sayılar küçük-endian'dır; `crc32`, metin baytlarının IEEE CRC32 değeridir.
+
+`Kaydet` şu sırayı izler (`dugum/disk.go`):
+
+1. Aynı `id` zaten varsa hiçbir şey yazmadan `nil` döner (idempotent).
+2. `metin.dat` sonuna tek `write` ile eklenir, ardından `fsync`.
+3. `vektor.dat` sonuna eklenir, ardından `fsync`.
+4. Ancak bundan sonra `id → konum` haritasına eklenir ve `nil` dönülür; `mmap` eşlemesine yeni kayıt sayısı bildirilir.
+
+**Neden bu sıra?** İstemciye `OK` denmesi, kaydın iki dosyada da diske indiği anlamına gelmelidir. Metin önce yazıldığı için çökme sonrası iki dosyadan yalnızca `metin.dat`'ın fazla olması beklenir; bu durum kurtarmada çözülür (aşağıda). Sıra tersine olsaydı `vektor.dat`'ta metni olmayan vektör kalırdı ve `Ara` sonuçta metin bulamazdı. `fsync` her adımdan sonra çağrılır; yoksa işletim sistemi sayfaları diske istediği sırayla yazabilir ve bu sıra güvencesi kalmaz (bkz. M2).
+
+**Neden idempotent?** Koordinatör zaman aşımında aynı kaydı yeniden gönderebilir ya da çökmeden sonra yeniden kopyalama aynı `id`'yi tekrar yollayabilir. Harita kaydı yalnızca iki `fsync` bittikten sonra eklendiği için, yarım kalmış bir `Kaydet`'in `id`'si haritada yoktur ve yeniden gönderildiğinde baştan yazılır; tam bitmiş bir `Kaydet` tekrar gelirse yazılmaz. Kayıt iki kez yazılmaz.
+
+**Eşzamanlılık.** `Kaydet` ve `Ara` aynı anda çalışabilir; `sync.RWMutex` ile `Kaydet` yazma kilidini, `Getir` okuma kilidini alır. Kilit olmasaydı iki eşzamanlı `Kaydet` aynı `id`'yi iki kez yazabilir ve harita konumları dosyadakiyle uyuşmazdı.
+
+### Çökme sonrası kurtarma (A2)
+
+Düğüm `kill -9` ile ölürse bir `Kaydet` iki dosyanın arasında yarım kalmış olabilir. Açılışta `kurtar()` (`dugum/disk.go`) şunları yapar:
+
+1. `metin.dat` baştan taranır; her kaydın başlığı okunur, metnin CRC'si hesaplanıp başlıktaki ile karşılaştırılır. Başlık yarımsa, uzunluk `0` ya da `16 MiB`'den büyükse (bozuk başlık), metin dosyanın ortasında bitiyorsa ya da CRC tutmuyorsa tarama **orada durur**. O noktadan sonrası, sağlam görünse bile, güvenilmez sayılır.
+2. `vektor.dat` boyunu `1544`'e böleriz; sondaki yarım kayıt sayılmaz.
+3. **İki dosyada ortak olan kayıt sayısı** `n = min(sağlam metin kaydı, tam vektör kaydı)` olur. Her iki dosya da bu `n` kayda göre `Truncate` ile kesilir ve `fsync` edilir. Kesilen bayt sayısı düğüm günlüğüne yazılır.
+4. `id → konum` haritası ilk `n` kayıttan kurulur ve `mmap` eşlemesi kesme işleminden **sonra** yapılır; aksi halde yarım bir kayıt, eşlemenin kayıt sayısını yanlış hesaplatırdı.
+
+**Kayıt sayıları farklı çıkarsa ne yapıyoruz ve neden?** `Kaydet` önce `metin.dat`'a, sonra `vektor.dat`'a yazdığı için iki dosyada ortak olan kayıtlar baştaki `n` tanesidir. Fazlası, istemciye henüz `OK` denmemiş, yarım kalmış bir `Kaydet`'tir. Bu kaydı atmak veri kaybı değildir: istemci `OK` almadığı için yeniden gönderir, `id` haritada olmadığı için kayıt baştan yazılır. Fazlayı tutmaya çalışmak ise vektörü ya da metni eksik bir kaydı canlı bırakır ve `Ara` ile `Getir` birbirini doğrulayamaz.
+
+**Bilinen sınır.** `vektor.dat` kayıtlarında CRC yoktur; kurtarma vektör için yalnızca dosya boyuna ve metin kayıt sayısına bakar. Bu yüzden vektör dosyasının ortasındaki bir bayt bozulması kurtarmada fark edilmez.
+
+### Test sonuçları: T3, düğüm tarafı
+
+`kill -9` taklit edilmiştir: depo kapatılır, dosyalar elle çökme sonrası durumlara getirilir ve depo yeniden açılır (`dugum/disk_kurtar_test.go`). Komut: `go test -race -v -run TestKurtar ./dugum`. Hepsi geçmiştir:
+
+| Test | Kurulan durum | Beklenen |
+|---|---|---|
+| `TestKurtarTemizAcilis` | Düğüm düzgün kapanmış | Hiçbir şey kesilmez, bütün kayıtlar okunur |
+| `TestKurtarYarimMetinKaydi` | `metin.dat` sonuna tam başlık ama kesik metin eklendi | Yarım kayıt kesilir, öncekiler korunur |
+| `TestKurtarMetinFazlaVektorEksik` | `vektor.dat`'tan son 1544 bayt silindi | Metin fazla; son metin kaydı da kesilir (`n = min`) |
+| `TestKurtarYarimVektorKaydi` | `vektor.dat` sonuna yarım kayıt eklendi | Yarım vektör kaydı kesilir |
+| `TestKurtarCRCBozuk` | Bir metin kaydının baytı bozuldu | Tarama orada durur, bozuk kayıt ve sonrası kesilir |
+| `TestKurtarSacmaUzunluk` | Başlıktaki uzunluk `0` ve `16 MiB + 1` | İki alt testte de kayıt kesilir, düğüm çökmez |
+
+Çıktı:
+
+```
+--- PASS: TestKurtarTemizAcilis
+--- PASS: TestKurtarYarimMetinKaydi
+--- PASS: TestKurtarMetinFazlaVektorEksik
+--- PASS: TestKurtarYarimVektorKaydi
+--- PASS: TestKurtarCRCBozuk
+--- PASS: TestKurtarSacmaUzunluk
+PASS
+ok  	vektordeposu/dugum	2.299s
+```
+
+Bu testler yalnızca düğümün dosya düzeyindeki kurtarmasını sınar. Gerçek `kill -9` ile kümenin tamamının (T2, T3, T4) sonucu `scripts/cokme-testi.sh` çıktısında, Üye 4'ün bölümündedir.
+
 ### M2: Saniyedeki `Kaydet` sayısı (`fsync`'li ve `fsync`'siz)
 
 **Ne ölçüldü?** 5 düğümlü kümeye (`R=2`, `DEPO=disk`, `YERLESIM=shard`) 8 eşzamanlı bağlantıyla 10.000 `ADD` gönderilmiş, saniyedeki `ADD` sayısı ve gecikme `yuk` aracıyla ölçülmüştür. Her `ADD`, iki düğümde `DiskDepo.Kaydet` çalıştırır. Ölçüm tek bir `Kaydet` çağrısını değil, koordinatör ve gRPC dahil bütün yazma yolunu kapsar.

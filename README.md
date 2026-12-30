@@ -191,36 +191,46 @@ bash scripts/kume-makinesi.sh dugum <koordinator-IP> 1       # her düğüm ayr�
 
 ### M3: Kaydet ve Ara sırasında sistem çağrıları (Üye 4)
 
-Makine: Intel i7-13620H (16 iş parçacığı), 15 GB bellek, Micron NVMe SSD, Ubuntu 24.04.3 (çekirdek 7.0), Linux üzerinde Docker 28.5 (Docker Desktop değil).
+Makine: Intel i7-13620H (16 iş parçacığı), 15 GB bellek, Micron NVMe SSD (MTFDKCD512QFM), Ubuntu 24.04.5 (çekirdek 7.0), Linux üzerinde Docker 29.10 (Docker Desktop değil). Küme: 5 düğüm, `DEPO=disk`, `YERLESIM=shard`, R=2, `sahte-embedder`, sıfırdan kurulmuş.
 
-Komut (3 tekrar, her tekrarda farklı `-ilk`):
+Komut (3 tekrar, her tekrarda farklı `-ilk`: 1000000, 2000000, 3000000):
 
 ```bash
-bash scripts/strace-dugum.sh 1 sh -c "yuk ekle -n 2500 -es 1 -ilk 3000000 && yuk sor -n 100 -k 10 -es 1"
+bash scripts/strace-dugum.sh 1 sh -c "yuk ekle -n 2500 -es 1 -ilk 1000000 && yuk sor -n 100 -k 10 -es 1"
 ```
 
-R=2 ve 5 düğüm olduğu için bir düğüm ADD'lerin yaklaşık %40'ını alır. Bu yüzden 2.500 ADD gönderildi; dugum-1'e düşen `Kaydet` sayısı STATS'taki kayıt sayısının artışından bulundu: 1030, 1020 ve 1010. ASK bütün düğümlere sorulduğu için 100 ASK, dugum-1'de 100 `Ara` demektir.
+R=2 ve 5 düğüm olduğu için bir düğüm ADD'lerin yaklaşık %40'ını alır. Bu yüzden 2.500 ADD gönderildi. dugum-1'e düşen `Kaydet` sayısı, komuttan önce ve sonra STATS'taki kayıt sayısının farkından bulundu: **1005, 1057 ve 1033**. ASK bütün düğümlere sorulduğu için 100 ASK, dugum-1'de 100 `Ara` demektir.
 
 | Sistem çağrısı | 1. tekrar | 2. tekrar | 3. tekrar | Açıklama |
 |---|---|---|---|---|
-| `fsync` | 2066 | 2040 | 2020 | Her `Kaydet`'te 2 tane: önce `metin.dat`, sonra `vektor.dat` (1030 × 2 = 2060) |
-| `write` | 5554 | 5480 | 5433 | Her `Kaydet`'te 2 dosya yazması (~2.060); kalanı gRPC cevaplarının sokete yazılması |
-| `pread64` | 2017 | 2018 | 2018 | Her `Ara` 10 sonuç döndürür; her sonucun metni `Getir` ile okunur, `Getir` 2 `pread` yapar (başlık + metin): 100 × 10 × 2 = 2.000 |
-| `read` | 6906 (3416 hata) | 6815 (3374 hata) | 6761 (3347 hata) | Soketten okuma. Hatalar `EAGAIN`: Go soketi veri kalmayana kadar okur, sonra `epoll` ile bekler |
-| `epoll_pwait` | 8556 | 8446 | 8451 | Go'nun ağ beklemesi (netpoller) |
-| `futex` | 16342 | 16010 | 15737 | Go çalışma zamanında goroutine'lerin uyutulup uyandırılması, kilitler |
-| `nanosleep` | 43228 | 42586 | 41086 | Go çalışma zamanının arka plan iş parçacığı (sysmon) ve kısa beklemeler |
-| `mmap` | 1 | 3 | 0 | `vektor.dat` eşlemesi ilk kayıtta 64 MB'a büyütülür (`Buyut`); ~1.000 kayıt (1,5 MB) bu alana sığdığı için ölçüm içinde yeniden büyütme gerekmez. 2. tekrardaki fazla çağrılar ayrıca izlenmedi; büyük olasılıkla Go çalışma zamanının kendi bellek ayırmasıdır |
-| **Toplam** | 85.033 | 83.727 | 81.837 | |
+| `fsync` | 2010 | 2114 | 2066 | Her `Kaydet`'te tam 2 tane: önce `metin.dat`, sonra `vektor.dat` (1005 × 2, 1057 × 2, 1033 × 2) |
+| `write` | 5428 | 5693 | 5555 | Her `Kaydet`'te 2 dosya yazması (2010 / 2114 / 2066); kalanı gRPC cevaplarının sokete yazılması |
+| `pread64` | 2017 | 2018 | 2018 | Her `Ara` 10 sonuç döndürür; her sonucun metni `Getir` ile okunur, `Getir` 2 `pread` yapar (başlık + metin): 100 × 10 × 2 = 2.000. Kalan 17–18 çağrı ayrıca izlenmedi |
+| `read` | 6752 (3334 hata) | 7069 (3489 hata) | 6904 (3417 hata) | Soketten okuma. Hatalar `EAGAIN`: Go soketi veri kalmayana kadar okur, sonra `epoll` ile bekler |
+| `epoll_pwait` | 8419 | 8757 | 8515 | Go'nun ağ beklemesi (netpoller) |
+| `futex` | 16082 | 16851 | 16438 | Go çalışma zamanında goroutine'lerin uyutulup uyandırılması, kilitler |
+| `nanosleep` | 41915 | 43987 | 43797 | Go çalışma zamanının arka plan iş parçacığı (sysmon) ve kısa beklemeler |
+| `mmap` | 27 | 1 | 1 | Yalnızca 1 tanesi bizim kodumuzdan: 1. tekrarın ilk `Kaydet`'inde `vektor.dat`'ın 64 MB'lık eşlemesi (`Buyut`). Kalanı Go çalışma zamanının (aşağıya bakınız) |
+| **Toplam** | 83.111 | 86.915 | 85.680 | |
 
-Aynı ölçümde: ortalama 156 ADD/sn (153,6 / 158,0 / 156,9), ADD gecikmesi ortalama ~6,4 ms.
+Aynı ölçümde: ortalama 151,4 ADD/sn (152,4 / 150,7 / 151,0), ADD gecikmesi ortalama 6,6 ms.
+
+**`mmap` çağrıları neden ayrıca izlendi?** `strace -c` yalnızca sayı verir. Hangi `mmap`'in bizim kodumuzdan geldiğini görmek için küme sıfırdan kurulup aynı komut `strace -f -e trace=mmap,munmap -p $(pidof dugum)` ile tekrar çalıştırıldı. 25 `mmap`'ten yalnızca biri bir dosyayı eşliyordu:
+
+```
+mmap(NULL, 67108864, PROT_READ, MAP_SHARED, 7, 0)      ← fd 7 = /veri/dugum-1/vektor.dat
+```
+
+Kalan 24'ü dosyasız (`MAP_ANONYMOUS`) ayırmalardı: yeni iş parçacıklarının 8 MB'lık yığınları (`MAP_STACK`, 3 tane), heap için 64–128 MB'lık adres alanı rezervasyonları (`PROT_NONE`) ve küçük ayırmalar. Bunlar Go çalışma zamanının ilk yük altında büyümesidir; 2. ve 3. tekrarda çalışma zamanı ısındığı için yalnızca 1'er `mmap` görüldü. Eşleme 64 MB olduğu ve ~3.000 kayıt (4,6 MB) buna sığdığı için ölçüm boyunca `Buyut` yeniden `mmap` yapmadı.
 
 Yorum:
 
-- `fsync` sayısı `Kaydet` sayısının tam 2 katıdır. Bu, yazma sırasının (metin → `fsync` → vektör → `fsync` → onay) her kayıtta uygulandığını gösterir. ADD hızını da bu iki `fsync` sınırlar.
+- `fsync` sayısı `Kaydet` sayısının tam 2 katıdır. Bu, yazma sırasının (metin → `fsync` → vektör → `fsync` → onay) her kayıtta uygulandığını gösterir. ADD hızını da bu iki `fsync` sınırlar: `fsync` çağrı başına ortalama ~0,3 ms sürmüştür.
 - **Vektör taraması için hiç sistem çağrısı yoktur.** `vektor.dat` `mmap` ile eşlendiği için 100 `Ara`'nın her biri bütün vektörleri doğrudan bellekten okur. Sayfa önbellekte değilse bu bir page fault olarak çekirdeğe gider; `strace` page fault'ları göstermez. `Ara` sırasında görünen tek disk çağrısı metinleri okuyan `pread64`'tür.
-- Çağrıların çoğu (`futex`, `nanosleep`, `epoll_pwait`, `read`) ödevin kodundan değil, Go çalışma zamanından ve gRPC'den gelir.
-- Üç tekrarın sayıları birbirine yakındır (toplamda en fazla %4 fark). Farkın çoğu, dugum-1'e düşen `Kaydet` sayısının tekrardan tekrara değişmesinden (1030, 1020, 1010) ve zamanlamaya bağlı Go çalışma zamanı çağrılarından gelir.
+- Çağrıların çoğu (`futex`, `nanosleep`, `epoll_pwait`, `read`) ödevin kodundan değil, Go çalışma zamanından ve gRPC'den gelir. `futex` sayıca `nanosleep`'ten sonra 2. sıradadır, ama `strace -c`'deki sürenin yaklaşık %80'i (%79,6–81,4) `futex`'tedir: bunlar iş parçacıklarının iş beklerken uyuduğu süredir, CPU harcanan süre değildir.
+- Üç tekrarın sayıları birbirine yakındır. Farkın çoğu, dugum-1'e düşen `Kaydet` sayısının tekrardan tekrara değişmesinden (1005, 1057, 1033) gelir: `fsync` ve dosya `write` sayıları bu farkla birebir değişir, `pread64` ise sabit kalır çünkü `Ara` sayısı her tekrarda 100'dür.
+
+**Ölçüm sırasında görülen bir şablon sorunu.** Bir denemede dugum-1 kümeye `127.0.0.1:7100` adresiyle katıldı ve hiç kayıt almadı. Düğüm açılırken kendi IP'sini koordinatöre UDP ile "bağlanarak" bulmaktadır (`cmd/dugum/main.go`, `kendiAdresim`). Koordinatörün adı o an Docker DNS'inde henüz çözülemiyorsa düğüm sessizce `127.0.0.1`'i ilan eder. Kalp atışı gönderdiği için STATS'ta `CANLI` görünür, ama koordinatör ona ulaşamaz ve kayıtları yedek düğümlere yazar. Bu yüzden ölçümden önce STATS'ta bütün düğümlerin `172.18.0.x` adresinde olduğu kontrol edildi; `127.0.0.1` görülürse küme yeniden başlatıldı.
 
 ### M4: ASK 10 süresi ve düğüm sayısı (Üye 3)
 

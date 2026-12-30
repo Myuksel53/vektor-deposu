@@ -4,7 +4,9 @@
 
 **Ne ölçüldü?** 5 düğümlü kümeye (`R=2`, `DEPO=disk`, `YERLESIM=shard`) 8 eşzamanlı bağlantıyla 10.000 `ADD` gönderilmiş, saniyedeki `ADD` sayısı ve gecikme `yuk` aracıyla ölçülmüştür. Her `ADD`, iki düğümde `DiskDepo.Kaydet` çalıştırır. Ölçüm tek bir `Kaydet` çağrısını değil, koordinatör ve gRPC dahil bütün yazma yolunu kapsar.
 
-**Makine:** Apple M3 (8 çekirdek), 8 GB RAM, SSD (Apple Fabric), macOS 27.0.1, **Docker Desktop (macOS üzerinde Linux sanal makinesi)**. Doğrudan Linux değildir.
+**Makine:** Apple M3 (8 çekirdek), 8 GB RAM, SSD (Apple Fabric), macOS 27.0.1, **Docker Desktop (macOS üzerinde Linux sanal makinesi)**. Doğrudan Linux değildir. Disk bilgisi `diskutil info /` çıktısındandır:
+
+![Disk bilgisi: Apple Fabric, SSD](docs/m2-makine-disk.png)
 
 **Komutlar** (her sürüm için ayrı proje adıyla, kümeler sırayla çalıştırılmıştır):
 

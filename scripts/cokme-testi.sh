@@ -7,10 +7,16 @@
 #   bash scripts/cokme-testi.sh t2         # yalnızca T2
 #   bash scripts/cokme-testi.sh t3         # yalnızca T3
 #   bash scripts/cokme-testi.sh t4         # yalnızca T4
+#   bash scripts/cokme-testi.sh t6         # çok makineli küme (laboratuvar): T1 ve T2
 #
 # DİKKAT: Her test kümeyi verileriyle birlikte silip (docker compose down -v)
 # sahte-embedder ile sıfırdan kurar. Depo türü .env'deki DEPO'dan, yerleşim
 # kume.conf'taki YERLESIM'den alınır.
+#
+# t6 kümeyi kurmaz ve SİLMEZ: koordinatörün çalıştığı makinede, kümeyi
+# scripts/kume-makinesi.sh ile kurduktan sonra çalıştırılır. Kümenin boş
+# olması gerekir. Script T2'de bir düğümün başka bir makinede elle öldürülmesini
+# bekler (docker kill -s KILL dugum-XY). MAKINE_EN_AZ=4 (en az kaç farklı makine).
 #
 # Ayarlanabilenler: N2=10000 (T2 kayıt sayısı), N3=20000 (T3 kayıt sayısı),
 #                   N4=5000 (T4 kayıt sayısı),
@@ -269,21 +275,133 @@ t4() {
     T4_SONUC=$(sonuc T4 "koordinatör kill -9 ve yeniden başlatma, $N4 GET + yeni ADD" "$neden")
 }
 
+# ---------------------------------------------------------------- T6
+# Laboratuvar: düğümler farklı makinelerde. Küme kurulmaz, silinmez; bu
+# makinedeki koordinatör kullanılır. Önce T1 (ADD ve dağılım), sonra T2:
+# kurban düğüm başka bir makinede elle öldürülür, script bunu STATS'tan anlar.
+
+t6() {
+    local makine_en_az=${MAKINE_EN_AZ:-4}
+    echo "T6: çok makineli küme, T1 ($N2 ADD ve dağılım) ve T2 (1 düğüm kill -9, GET + ASK)"
+
+    # 0. Küme hazır mı? Kurmayız, yalnızca kontrol ederiz.
+    if ! docker compose ps --status running -q koordinator 2>/dev/null | grep -q .; then
+        echo "  HATA: bu makinede koordinatör çalışmıyor." >&2
+        echo "        Önce: EMBEDDER=sahte-embedder bash scripts/kume-makinesi.sh koordinator <dil-modeli-IP|yok>" >&2
+        exit 2
+    fi
+    stats >"$CIKTI/t6-stats-bas.txt"
+    sed 's/^/  /' "$CIKTI/t6-stats-bas.txt"
+    local canli toplam makine
+    canli=$(grep -c ' CANLI ' "$CIKTI/t6-stats-bas.txt" || true)
+    toplam=$(awk '$1 == "TOPLAM" { print $2 }' "$CIKTI/t6-stats-bas.txt")
+    makine=$(awk '$1 == "DUGUM" && $4 == "CANLI" { sub(/:[0-9]+$/, "", $3); print $3 }' "$CIKTI/t6-stats-bas.txt" | sort -u | wc -l)
+    if [[ $canli -lt 2 ]]; then
+        echo "  HATA: en az 2 CANLI düğüm gerekir ($canli var)" >&2; exit 2
+    fi
+    if [[ ${toplam:-0} -ne 0 ]]; then
+        echo "  HATA: küme boş değil (TOPLAM $toplam). Her makinede önce:" >&2
+        echo "        bash scripts/kume-makinesi.sh durdur && docker compose down -v" >&2
+        exit 2
+    fi
+    if awk '$1 == "DUGUM" && $3 ~ /^127\./ { bulundu = 1 } END { exit !bulundu }' "$CIKTI/t6-stats-bas.txt"; then
+        echo "  UYARI: 127.0.0.1 ile katılmış düğüm var; koordinatör ona ulaşamaz. O düğümü yeniden başlatın." >&2
+    fi
+    echo "  $canli düğüm CANLI, $makine farklı makinede"
+
+    # 1. T1: kayıtları ekle, dağılıma bak
+    local neden1="" neden2=""
+    [[ $makine -ge $makine_en_az ]] || neden1="düğümler $makine makinede, en az $makine_en_az olmalı"
+    cumleler 1 "$N2" >"$CIKTI/t6-kayitlar.txt"
+    awk -F'\t' '{ print "ADD " $1 " " $2 }' "$CIKTI/t6-kayitlar.txt" | gonder >"$CIKTI/t6-add.txt"
+    local ok
+    ok=$(grep -c '^OK$' "$CIKTI/t6-add.txt" || true)
+    echo "  ADD: $ok / $N2 OK"
+    [[ $ok -eq $N2 || -n $neden1 ]] || neden1="$((N2 - ok)) ADD OK almadı"
+    sleep 3 # düğümler kayıt sayılarını kalp atışıyla (2 sn'de bir) bildirir
+    stats >"$CIKTI/t6-stats-t1.txt"
+
+    # Dağılım: ortalama = N × KOPYA / düğüm sayısı, her düğüm ortalamanın ±%20'sinde olmalı
+    local kopya disari
+    kopya=$(sed -n 's/^KOPYA=//p' kume.conf | tail -1)
+    kopya=${kopya:-2}
+    echo "  Dağılım (ortalama $N2 × $kopya / $canli, izin verilen ±%20):"
+    awk -v n="$N2" -v r="$kopya" -v d="$canli" '
+        $1 == "DUGUM" && $4 == "CANLI" {
+            ort = n * r / d; s = ($5 - ort) / ort * 100
+            printf "    dugum-%-5s %-21s %6d kayıt  %+6.1f%%%s\n", $2, $3, $5, s, (s < -20 || s > 20) ? "  ARALIK DIŞI" : ""
+        }' "$CIKTI/t6-stats-t1.txt"
+    disari=$(awk -v n="$N2" -v r="$kopya" -v d="$canli" '
+        $1 == "DUGUM" && $4 == "CANLI" { ort = n * r / d; s = ($5 - ort) / ort * 100; if (s < -20 || s > 20) x++ }
+        END { print x + 0 }' "$CIKTI/t6-stats-t1.txt")
+    [[ $disari -eq 0 || -n $neden1 ]] || neden1="$disari düğüm ±%20 aralığının dışında"
+    T1_SONUC=$(sonuc "T6/T1" "$canli düğüm, $makine makine, $N2 ADD ve dağılım" "$neden1")
+
+    # 2. T2: çökmeden önce ASK
+    ask_sonuclari >"$CIKTI/t6-ask-once.txt"
+    local dolu_ask
+    dolu_ask=$(grep -c '^RESULTS 10$' "$CIKTI/t6-ask-once.txt" || true)
+    if [[ $dolu_ask -lt $SORGU_SAYISI ]]; then
+        echo "  ASK: $SORGU_SAYISI sorgunun yalnızca $dolu_ask tanesi 10 sonuç döndürdü (çökmeden önce)"
+        neden2="ASK çökmeden önce de sonuç döndürmüyor ($dolu_ask / $SORGU_SAYISI)"
+    fi
+
+    # 3. Kurban başka bir makinede elle öldürülür; biz OLU olmasını bekleriz
+    local olu_once
+    olu_once=$(stats | grep -c ' OLU ' || true)
+    echo
+    echo "  >>> Şimdi BAŞKA bir makinede bir düğümü öldürün:  docker kill -s KILL dugum-<ad>"
+    echo "  >>> Canlı düğümler: $(awk '$1 == "DUGUM" && $4 == "CANLI" { printf "dugum-%s ", $2 }' "$CIKTI/t6-stats-t1.txt")"
+    echo "  >>> Script düğümün OLU olmasını bekliyor (en çok 5 dakika)..."
+    local kurban=""
+    for _ in $(seq 1 300); do
+        if [[ $(stats | tee "$CIKTI/t6-stats-son.txt" | grep -c ' OLU ' || true) -gt $olu_once ]]; then
+            kurban=$(awk '$1 == "DUGUM" && $4 == "OLU" { print $2 }' "$CIKTI/t6-stats-son.txt" | tail -1)
+            break
+        fi
+        sleep 1
+    done
+    if [[ -z $kurban ]]; then
+        echo "  HATA: 5 dakikada hiçbir düğüm OLU olmadı" >&2
+        T2_SONUC=$(sonuc "T6/T2" "1 düğüm kill -9" "hiçbir düğüm öldürülmedi")
+        return
+    fi
+    echo "  dugum-$kurban OLU"
+
+    # 4. Bütün GET'ler ve aynı ASK'lar
+    local okunamayan
+    okunamayan=$(get_dogrula "$CIKTI/t6-kayitlar.txt")
+    echo "  GET: $((N2 - okunamayan)) / $N2 doğru metin"
+    if [[ $okunamayan -gt 0 && -z $neden2 ]]; then
+        neden2="$okunamayan id okunamadı: $(ilk_idler "$CIKTI/okunamayan.txt")..."
+    fi
+    ask_sonuclari >"$CIKTI/t6-ask-sonra.txt"
+    if ! diff -q "$CIKTI/t6-ask-once.txt" "$CIKTI/t6-ask-sonra.txt" >/dev/null; then
+        echo "  ASK: sonuçlar çökmeden öncekiyle AYNI DEĞİL (diff $CIKTI/t6-ask-*.txt)"
+        [[ -n $neden2 ]] || neden2="ASK sonuçları değişti"
+    else
+        echo "  ASK: $SORGU_SAYISI sorgunun sonuçları çökmeden öncekiyle aynı"
+    fi
+    T2_SONUC=$(sonuc "T6/T2" "dugum-$kurban kill -9, $N2 GET + $SORGU_SAYISI ASK" "$neden2")
+}
+
 # ---------------------------------------------------------------- ana akış
 
-T2_SONUC="" T3_SONUC="" T4_SONUC=""
+T1_SONUC="" T2_SONUC="" T3_SONUC="" T4_SONUC=""
 case ${1:-hepsi} in
 t2) t2 ;;
 t3) t3 ;;
 t4) t4 ;;
+t6) t6 ;;
 hepsi) t2; echo; t3; echo; t4 ;;
-*) echo "kullanım: bash scripts/cokme-testi.sh [t2|t3|t4|hepsi]" >&2; exit 2 ;;
+*) echo "kullanım: bash scripts/cokme-testi.sh [t2|t3|t4|t6|hepsi]" >&2; exit 2 ;;
 esac
 
 echo
 echo "================ SONUÇ ================"
+[[ -z $T1_SONUC ]] || echo "$T1_SONUC"
 [[ -z $T2_SONUC ]] || echo "$T2_SONUC"
 [[ -z $T3_SONUC ]] || echo "$T3_SONUC"
 [[ -z $T4_SONUC ]] || echo "$T4_SONUC"
 echo "Ara dosyalar: $CIKTI"
-grep -q KALDI <<<"$T2_SONUC$T3_SONUC$T4_SONUC" && exit 1 || exit 0
+grep -q KALDI <<<"$T1_SONUC$T2_SONUC$T3_SONUC$T4_SONUC" && exit 1 || exit 0

@@ -100,7 +100,7 @@ func (e *VektorEsleme) Tara(sorgu []float32, k int) []vektor.Sonuc {
 		var skor float32
 		for j := 0; j < vektor.Boyut; j++ { // 384 sayı
 			x := math.Float32frombits(binary.LittleEndian.Uint32(kayit[8+j*4:]))
-			skor += x * sorgu[j] // iç çarpım
+			skor += float32(x * sorgu[j]) // iç çarpım
 		}
 
 		if len(enIyi) < k { // liste daha dolmadı: direkt ekle

@@ -88,6 +88,8 @@ Eşleme `sync.RWMutex` ile korunur. Aramalar okuma kilidi alır ve aynı anda ç
 ### 1.4 Shard haritası ve yerleşim (Üye 3)
 
 - 1024 shard var. id, splitmix64 ile karıştırılıp shard'a eşlenir; böylece ardışık id'ler de dengeli dağılır.
+- Shard sayısı düğüm sayısından çok büyük seçildi; bu, yükü dengeli dağıtarak T1'deki ±%20 ölçütünü sağlamayı kolaylaştırır.
+- Sonradan katılan düğüm, sıralamada ilk R'ye girdiği shard'ların yeni kayıtlarını alır; eski kayıtlar taşınmaz.
 - Her shard için canlı düğümler rendezvous hashing ile sıralanır, ilk R=2 düğüm seçilir. Bir düğüm ölünce sıradaki devreye girer.
 
 ### 1.5 Okuma ve arama: GET, ASK (Üye 3)
@@ -368,7 +370,7 @@ strace -c -e trace=read,write,sendfile /tmp/kopya sendfile /tmp/v.dat
 
 ### T1: Dağılım (Üye 3)
 
-T1 (R=2, 5 düğüm, 10.000 ADD, 8 bağlantı, sahte-embedder): 10.000 OK, 41,12 sn, 243,2 ADD/sn.
+T1 (R=2, 5 düğüm, 10.000 ADD, 8 bağlantı, sahte-embedder): 10.000 OK, 56,03 sn, 178,5 ADD/sn.
 
 | Düğüm | Kayıt | Ortalamadan sapma |
 |---|---|---|
@@ -379,6 +381,17 @@ T1 (R=2, 5 düğüm, 10.000 ADD, 8 bağlantı, sahte-embedder): 10.000 OK, 41,12
 | 5 | 4143 | +%3,6 |
 
 Ortalama = 10.000 × 2 / 5 = 4000. İzin verilen aralık 3200–4800. Bütün düğümler aralıkta, ölçüt sağlanıyor.
+
+T1 sonrası `STATS` çıktısı:
+
+```
+DUGUM 1 172.18.0.8:7100 CANLI 4084
+DUGUM 2 172.18.0.3:7100 CANLI 4132
+DUGUM 3 172.18.0.7:7100 CANLI 3703
+DUGUM 4 172.18.0.6:7100 CANLI 3938
+DUGUM 5 172.18.0.4:7100 CANLI 4143
+TOPLAM 10000
+```
 
 ### T2, T3, T4: Çökme testleri (Üye 4)
 

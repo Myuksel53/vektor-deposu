@@ -33,7 +33,7 @@ Sistem bir koordinatörden ve birden fazla depolama düğümünden oluşur. İst
 | Shard yerleşimi (`ShardYerlesim`) | `koordinator/shard_yerlesim.go` |
 | Kalıcı katalog (`katalog.log`) | `koordinator/katalog.go` |
 | Çökme testleri (T2, T3, T4) | `scripts/cokme-testi.sh` |
-| T5 için 1.000.000 kayıtta arama süresi | `cmd/t5/main.go` |
+| T5: 1.000.000 kaydın üretilmesi ve arama süresi | `cmd/t5-yukle`, `cmd/t5` |
 
 ### 1.1 Görev A: Dosya biçimleri ve yazma sırası (Üye 1)
 
@@ -45,7 +45,45 @@ Sistem bir koordinatörden ve birden fazla depolama düğümünden oluşur. İst
 
 ### 1.3 `mmap` ile arama ve eşlemenin büyütülmesi (Üye 2)
 
-> Bu bölümü Üye 2 yazacak: `vektor.dat`'ın `mmap` ile eşlenmesi, eşlemenin nasıl büyütüldüğü, `Ara` ile `Kaydet` aynı anda çalışırken kilitleme.
+Kod: `dugum/disk_ara.go`, test: `dugum/disk_ara_test.go`.
+
+Her düğüm, vektörleri `vektor.dat` dosyasında 1544 baytlık sabit boyutlu kayıtlar hâlinde tutar (8 bayt id, 384 × `float32` vektör). `ASK` geldiğinde düğüm bu dosyadaki bütün vektörleri sorguyla karşılaştırır ve en yakın `k` kaydı döndürür. Bu işi `dugum/disk_ara.go` yapar.
+
+| Fonksiyon | Görevi | Kilit |
+|---|---|---|
+| `YeniEsleme` | Düğüm açılırken, kurtarma bittikten sonra dosyayı eşler | yok |
+| `Tara` | Bütün kayıtları tarar, en yüksek puanlı `k` kaydı döndürür | okuma |
+| `Buyut` | Yeni kaydı aramaya açar, gerekirse eşlemeyi büyütür | yazma |
+| `Kapat` | Eşlemeyi kaldırır (`munmap`) | yazma |
+
+#### Arama
+
+`vektor.dat`, `mmap` ile belleğe eşlenir ve doğrudan oradan okunur. Puan, sorgu ile kaydın iç çarpımıdır; vektörler birim uzunlukta olduğu için kosinüs benzerliğine eşittir. Puanlar eşitse küçük id önce gelir.
+
+`Tara` yalnızca id ve puan üretir. Metinleri `DiskDepo.Ara`, `metin.dat`'tan okur. Böylece 1.000.000 kayıt taransa da yalnızca `k` metin okunur.
+
+#### Eşlemenin büyütülmesi
+
+Eşleme dolduğunda boyu iki katına çıkarılır; en küçük boy 64 MB'tır. Boş bir depodan 1.000.000 kayda 6 `mmap` çağrısıyla ulaşılır. Her kayıtta yeniden eşlemek 1.000.000 çağrı gerektirirdi.
+
+- Önce yeni eşleme açılır, sonra eskisi kaldırılır. Yeni `mmap` hata verirse eski eşleme kullanılmaya devam eder.
+- Eşleme dosyadan büyük olabilir. Dosya sonunu aşan sayfalara erişmek `SIGBUS` üretir. Bu yüzden `Tara` yalnızca `adet` kadar kaydı okur; `adet`, iki `fsync` tamamlandıktan sonra artırılır.
+
+#### Eşzamanlılık
+
+Eşleme `sync.RWMutex` ile korunur. Aramalar okuma kilidi alır ve aynı anda çalışabilir. `Buyut` ve `Kapat` yazma kilidi alır ve süren aramaların bitmesini bekler; böylece okunmakta olan bölge kaldırılamaz. `Buyut` beklerken gelen yeni aramalar da onun arkasında sıraya girer.
+
+`DiskDepo.Ara`, deponun `d.mu` kilidini kendisi almaz; `Tara` ve `Getir` kendi kilitlerini alır. `Ara` da `d.mu`'yu alsaydı aynı okuma kilidi iç içe iki kez alınırdı. Araya yazma kilidi bekleyen bir `Kaydet` girdiğinde ikisi birbirini bekler ve düğüm kilitlenirdi (deadlock).
+
+#### Farklı işlemcilerde aynı puan
+
+İç çarpımda her çarpma `float32(x * sorgu[j])` biçiminde ayrıca yuvarlanır. Bu, aynı kaydın her makinede aynı puanı almasını sağlar. Gereksinim T6 denemesinde ortaya çıkmıştır (bkz. [T6](#t6-dört-makineli-deneme)).
+
+#### Aramanın bilinen sınırları
+
+- Bütün kayıtlar tarandığı için arama süresi kayıt sayısıyla doğru orantılı artar.
+- `Kaydet`, süren aramanın bitmesini bekler. Bu süre 1.000.000 kayıtta yaklaşık 0,3 saniyedir.
+- `Buyut` hata verirse kayıt diskte durur ancak bir sonraki başarılı `Buyut`'a ya da düğümün yeniden açılmasına kadar aramada görünmez.
 
 ### 1.4 Shard haritası ve yerleşim (Üye 3)
 
@@ -176,14 +214,43 @@ bash scripts/kume-makinesi.sh dugum <koordinator-IP> 1       # her düğüm ayr�
 
 | # | Ölçüm | Kim | Durum |
 |---|---|---|---|
-| M1 | 1.000.000 vektörde `ASK 10`: `read` ile ve `mmap` ile, page fault sayıları | Üye 2 | yapılacak |
+| M1 | 1.000.000 vektörde `ASK 10`: `read` ile ve `mmap` ile, page fault sayıları | Üye 2 | bitti |
 | M2 | Saniyedeki `Kaydet`: `fsync` ile ve `fsync` olmadan | Üye 1 | yapılacak |
 | M3 | 1.000 `Kaydet` + 100 `Ara` sırasında `strace -c -f` | Üye 4 | bitti |
 | M4 | *(Bonus)* 1, 3 ve 5 düğümle `ASK 10` süresi | Üye 3 | bitti |
+| M5 | *(Bonus)* (b) `madvise` ipuçları, (c) `read`+`write` ile `sendfile` | Üye 2 | bitti |
 
 ### M1: read ve mmap ile arama (Üye 2)
 
-> Bu bölümü Üye 2 yazacak.
+**Makine:** Intel Core i7-13620H, 16 GB RAM, SOLIDIGM SSDPFINW512GZL 512 GB NVMe SSD, Ubuntu 22.04.5 (çekirdek 6.8.0), Docker'sız Linux.
+
+**Veri:** 1.000.000 vektör, 1544 MB. Her ölçüm 5 kez tekrarlanmıştır.
+
+Düğümde yalnızca `mmap` ile arama bulunduğu için karşılaştırma, iki yöntemi de içeren hazır `uygulama/03-mmap-arama/ara.c` programıyla yapılmıştır. Programın bir kopyasında sonuç sayısı (`K`) 10 yapılmış, M5 (b) için `MADV_WILLNEED` satırı eklenmiştir. Düğümdeki gerçek `ASK 10` süresi [T5](#t5-1000000-vektörde-arama-üye-2) bölümünde verilmiştir. Page fault sayıları `getrusage` ile ölçülmüştür.
+
+```bash
+sed -E -e 's/^(#define K +)[0-9]+/\110/' \
+  -e '/if \(seq\) madvise/a if (strcmp(argv[argc-1], "willneed") == 0) madvise(m, st.st_size, MADV_WILLNEED);' \
+  uygulama/03-mmap-arama/ara.c > /tmp/ara10.c
+gcc -O2 -o /tmp/ara10 /tmp/ara10.c -lm
+/tmp/ara10 uret /tmp/v.dat 1000000
+/tmp/ara10 read /tmp/v.dat            # sıcak önbellek (mmap için: mmap)
+/tmp/ara10 read /tmp/v.dat soguk      # soğuk önbellek
+```
+
+| Yöntem | Önbellek | 5 tekrar (sn) | Ortalama | Minor fault | Major fault |
+|---|---|---|---|---|---|
+| `read` | sıcak | 0,792 · 0,811 · 0,805 · 0,801 · 0,834 | **0,809 sn** | 376.967 | 0 |
+| `mmap` | sıcak | 0,356 · 0,342 · 0,342 · 0,342 · 0,352 | **0,347 sn** | 23.573 | 0 |
+| `read` | soğuk | 1,196 · 1,190 · 1,197 · 1,215 · 1,214 | **1,202 sn** | 376.966 | 0 |
+| `mmap` | soğuk | 0,817 · 0,849 · 0,840 · 0,832 · 0,825 | **0,833 sn** | 23.573 | 2 |
+
+**Yorum**
+
+- **Sıcak önbellek:** Veri iki durumda da RAM'dedir. `read` veriyi ayrıca programın belleğine kopyalar, `mmap` yerinde okur. Fark, bu kopyadan ve kopya için ayrılan yeni bellekten gelir.
+- **Minor fault:** `read` için ayrılan 1,5 GB'lık yeni bellek yaklaşık 377 bin sayfadır ve her sayfa bir fault üretir. `mmap`'te çekirdek her fault'ta komşu 16 sayfayı birden eşler (fault-around); sayı bu yüzden 16 kat azdır.
+- **Soğuk önbellek:** Veri diskten geldiği için iki yöntem de yavaşlar. `mmap` yine %31 daha kısa sürer.
+- **Major fault:** Dosya sırayla okunduğu için çekirdek sonraki sayfaları önceden getirir (readahead). Bu yüzden soğukta yalnızca 2 major fault görülür.
 
 ### M2: fsync ile ve fsync olmadan Kaydet (Üye 1)
 
@@ -246,6 +313,48 @@ Komutlar: `yuk ekle -n (düğüm×2000) -es 8`, sonra 3 kez `yuk sor -n 100 -k 1
 
 Yorum: 1'den 3 düğüme veri 3 katına çıktığı halde süre değişmedi; scatter-gather beklentiyi karşıladı. 5 düğümde süre yaklaşık %46 arttı. Olası nedenler: koordinatör en yavaş düğümü bekler; bu veri boyutunda arama çok kısa olduğundan ağ ve birleştirme maliyeti öne çıkar; bütün düğümler aynı makinede kaynak paylaşır. Bu nedenler ayrıca ölçülmedi.
 
+### M5: madvise ve sendfile (Üye 2)
+
+Bonus ölçümlerden (b) ve (c) yapılmıştır. Makine ve veri M1 ile aynıdır, her ölçüm 5 kez tekrarlanmıştır.
+
+#### (b) `mmap` aramasında `madvise`
+
+M1 ile aynı oturumda, M1'de hazırlanan programla ölçülmüştür.
+
+```bash
+/tmp/ara10 mmap /tmp/v.dat [soguk] [seq | willneed]
+```
+
+| Önbellek | İpucu | 5 tekrar (sn) | Ortalama | Major fault |
+|---|---|---|---|---|
+| sıcak | yok | 0,356 · 0,342 · 0,342 · 0,342 · 0,352 | **0,347 sn** | 0 |
+| sıcak | `MADV_SEQUENTIAL` | 0,347 · 0,336 · 0,342 · 0,342 · 0,335 | **0,340 sn** | 0 |
+| sıcak | `MADV_WILLNEED` | 0,339 · 0,341 · 0,335 · 0,350 · 0,342 | **0,341 sn** | 0 |
+| soğuk | yok | 0,817 · 0,849 · 0,840 · 0,832 · 0,825 | **0,833 sn** | 2 |
+| soğuk | `MADV_SEQUENTIAL` | 0,832 · 0,837 · 0,824 · 0,819 · 0,834 | **0,829 sn** | 3 |
+| soğuk | `MADV_WILLNEED` | 0,830 · 0,818 · 0,822 · 0,836 · 0,820 | **0,825 sn** | 2 |
+
+**Yorum:** Ortalamalar arasındaki fark, tekrarlar arasındaki oynamadan küçüktür. Sıcakta veri zaten RAM'dedir. Soğukta dosya baştan sona okunduğu için çekirdek önden okumayı kendiliğinden yapar. Bu nedenle `disk_ara.go`'da `madvise` kullanılmamıştır.
+
+#### (c) `read`+`write` ve `sendfile`
+
+`vektor.dat`, hazır `uygulama/05-sifir-kopya/kopya.c` programıyla ham TCP üzerinden başka bir process'e gönderilmiştir. Alıcı aynı makinededir (127.0.0.1), dosya önbellektedir.
+
+```bash
+gcc -O2 -o /tmp/kopya uygulama/05-sifir-kopya/kopya.c
+/tmp/kopya readwrite /tmp/v.dat
+/tmp/kopya sendfile /tmp/v.dat
+strace -c -e trace=read,write,sendfile /tmp/kopya readwrite /tmp/v.dat
+strace -c -e trace=read,write,sendfile /tmp/kopya sendfile /tmp/v.dat
+```
+
+| Yöntem | 5 tekrar (sn) | Ortalama | Çekirdek CPU | Sistem çağrısı |
+|---|---|---|---|---|
+| `read`+`write` | 0,324 · 0,327 · 0,314 · 0,325 · 0,326 | **0,323 sn** | 0,319 sn | 23.562 `read`, 23.561 `write` |
+| `sendfile` | 0,199 · 0,186 · 0,187 · 0,187 · 0,181 | **0,188 sn** | 0,054 sn | 1 `sendfile` |
+
+**Yorum:** `read`+`write` veriyi önce programın belleğine, oradan sokete kopyalar. `sendfile`'da veri programa hiç uğramaz; gönderenin çekirdek CPU süresi yaklaşık 6 kat azalır. Toplam süre aynı oranda azalmaz, çünkü alıcı veriyi iki yöntemde de kendi belleğine kopyalar.
+
 ## 4. Test sonuçları
 
 | # | Senaryo | Kim | Sonuç |
@@ -254,8 +363,8 @@ Yorum: 1'den 3 düğüme veri 3 katına çıktığı halde süre değişmedi; sc
 | T2 | T1 sonrası 1 düğüm `kill -9` | Üye 4 | GECTI |
 | T3 | ADD yükü sürerken 1 düğüm `kill -9`, sonra yeniden başlatma | Üye 1, Üye 4 | GECTI |
 | T4 | 5.000 ADD sonrası koordinatör `kill -9`, yeniden başlatma | Üye 4 | GECTI |
-| T5 | Tek düğüm, 1.000.000 vektör, `ASK 10` 2 sn'nin altında | Üye 2 | yapılacak |
-| T6 | Laboratuvarda en az 4 makinede T1 + T2 | herkes | laboratuvarda |
+| T5 | Tek düğüm, 1.000.000 vektör, `ASK 10` 2 sn'nin altında | Üye 2 | GECTI (ortalama 0,31 sn) |
+| T6 | Laboratuvarda en az 4 makinede T1 + T2 | herkes | provada GECTI (2. deneme) |
 
 ### T1: Dağılım (Üye 3)
 
@@ -302,14 +411,83 @@ T4 doğrudan katalogu sınar. Aynı test `YERLESIM=basit` ile (katalog yalnızca
 
 ### T5: 1.000.000 vektörde arama (Üye 2)
 
-> Bu bölümü Üye 2 yazacak (`cmd/t5`).
+`ADD` her kayıtta `fsync` beklediği için veri `cmd/t5-yukle` ile topluca hazırlanmıştır. Ayarlar: `DEPO=disk`, `YERLESIM=shard`, `KOPYA=1`, `sahte-embedder`, sıcak önbellek. Ölçüm, M1'deki makinede Docker olmadan yapılmıştır.
+
+```bash
+go build -o /tmp/t5bin/ ./cmd/...
+export PATH=/tmp/t5bin:$PATH          # her terminalde
+t5-yukle /tmp/t5veri 1000000          # veri hazır olmadan diğerleri açılmamalıdır
+
+# 1. terminal
+KOPYA=1 VERI=/tmp/t5veri/koordinator koordinator -conf kume.conf
+# 2. terminal
+dugum -ad dugum-1 -dinle 127.0.0.1:7101 -veri /tmp/t5veri/dugum-1 -depo disk
+# 3. terminal
+yuk sor -n 20 -k 10                   # ASK 10 süresi
+t5 /tmp/t5veri/dugum-1/vektor.dat     # yalnızca Tara süresi
+```
+
+| Tekrar | `ASK 10` sayısı | Ortalama | En uzun |
+|---|---|---|---|
+| 1 | 20 | 310 ms | 373 ms |
+| 2 | 20 | 309 ms | 329 ms |
+| 3 | 20 | 318 ms | 497 ms |
+| 4 | 20 | 315 ms | 353 ms |
+
+Ortalama 0,31 saniye, en uzun istek 0,50 saniyedir; ikisi de 2 saniyelik sınırın altındadır. Yalnızca `Tara`'yı ölçen `cmd/t5` ortalama 292 ms vermiştir. İki değerin yakınlığı, sürenin neredeyse tamamının taramada geçtiğini gösterir.
+
+Şekil 1, `Tara`'daki `float32` düzeltmesinden sonra alınan 4. tekrarı gösterir. Puanın 1'i biraz aşmasının nedeni, `cmd/t5`'in sorgu vektörünü bilerek biraz değiştirmesidir; sıralamayı etkilemez.
+
+![Şekil 1. T5 çıktısı](docs/uye2/t5.png)
+
+*Şekil 1. T5: koordinatör (sol), düğüm (orta), ölçüm (sağ)*
+
+**Birim testleri:** `go test -race ./dugum` geçmektedir. `disk_ara_test.go` şunları sınar: boş depoda arama, kayıt eklenirken eşzamanlı arama, depo yeniden açıldığında aynı sonuç ve geçersiz girdi.
+
+### T6: dört makineli deneme
+
+Laboratuvar demosundan önceki prova 31 Aralık 2026'da yapılmış, aynı ağdaki dört makinenin her birinde bir düğüm çalıştırılmıştır.
+
+| Kontrol | 1. deneme | 2. deneme |
+|---|---|---|
+| 10.000 `ADD` | tamamı `OK` | tamamı `OK` |
+| Dağılım (sınır ±%20) | en çok %3,8 sapma | en çok %3,8 sapma |
+| Düğüm öldükten sonra 10.000 `GET` | tamamı doğru | tamamı doğru |
+| 20 `ASK 10` | **7'si farklı** | tamamı aynı |
+| Sonuç | T1 GECTI, T2 **KALDI** | T1 GECTI, T2 **GECTI** |
+
+![Şekil 2. T6, 1. deneme](docs/uye2/t6-kaldi.jpeg)
+
+*Şekil 2. T6, birinci deneme: T2 kaldı, `ASK` sonuçları değişti*
+
+**Hatanın nedeni:** Aynı sorgu, açık kalan üç düğüme ayrı ayrı gönderilmiştir. İki düğümde birden bulunan 1.916 sonucun 345'inde puan son basamakta farklı çıkmıştır. Örneğin 8773 numaralı kaydın puanı Mac'te 0,878309846, koordinatör makinesinde 0,878309906'dır.
+
+Makinelerden biri ARM işlemcili bir Mac'tir. Go, ARM'de çarpma ve toplamayı tek komutta (FMA) birleştirebilir; bu durumda iki yerine bir yuvarlama yapılır. Mac'ten gelen 2.000 puanın tamamı FMA'lı hesapla, diğer iki makineden gelen puanların tamamı ayrı yuvarlanan hesapla birebir aynı çıkmıştır. Düğüm öldüğünde bazı kayıtlar başka bir makinedeki kopyadan okunmuş, puanları çok yakın olan kayıtlar yer değiştirmiştir.
+
+**Çözüm:** Çarpım ayrıca yuvarlanmıştır:
+
+```go
+skor += float32(x * sorgu[j])   // önceki hâli: skor += x * sorgu[j]
+```
+
+İkinci denemede 20 sorgunun tamamı aynı sonucu vermiştir. Hata tek makinede görülmez, çünkü bütün düğümler aynı işlemcide çalışır.
+
+![Şekil 3. T6, 2. deneme](docs/uye2/t6-gecti.jpeg)
+
+*Şekil 3. T6, ikinci deneme: T1 ve T2 geçti*
+
+**T1–T4 tekrarı:** `Tara` değiştiği için bu testler Üye 2'nin makinesinde yeniden çalıştırılmıştır. T2, T3 ve T4 `GECTI` sonucunu vermiştir. T1, T2'nin ilk aşamasından okunmuştur: 10.000 `ADD`'in tamamı `OK` almış, düğümlere 3.737 ile 4.236 arasında kayıt düşmüştür (izin verilen aralık 3.200–4.800).
+
+![Şekil 4. T2, T3 ve T4 çıktısı](docs/uye2/t2-t3-t4.png)
+
+*Şekil 4. T2, T3 ve T4 çıktısı*
 
 ## 5. İş bölümü
 
 | Üye | Kod | Testler | Ölçümler | Dallar (PR) |
 |---|---|---|---|---|
 | 1 · Meryem Sena Yüksel | `dugum/disk.go`: dosya biçimleri, yazma sırası, `fsync`, idempotent kayıt, açılışta kurtarma (CRC, `ftruncate`); `dugum/disk_kurtar_test.go` | T3 (düğüm tarafı) | M2 | `yazma_kurtarma_uye1` (#1, #3), `kurtar-test-uye1` (#10) |
-| 2 · Sefa Merve Öztürk | `dugum/disk_ara.go`: `mmap` ile arama, eşlemenin büyütülmesi, eşzamanlı `Ara`; `cmd/t5` | T5 | M1 | `arama-uye2` (#2), `arama-baglama-uye2` (#8), `arama-duzeltme-uye2` (#9) |
+| 2 · Sefa Merve Öztürk | `dugum/disk_ara.go`: `mmap` ile arama, eşlemenin büyütülmesi, eşzamanlı `Ara`; `dugum/disk_ara_test.go`; `cmd/t5`, `cmd/t5-yukle` | T5 | M1, M5 (b, c) | `arama-uye2` (#2), `arama-baglama-uye2` (#8), `arama-duzeltme-uye2` (#9), `t5-uye2` (#12), `puan-duzeltme-uye2` (#16), `readme-uye2` |
 | 3 · Zehra Oğuz | `koordinator/shard_yerlesim.go`: shard haritası, R kopya, paralel `Kaydet`, yedek düğüm, GET'te kopya değiştirme, scatter-gather ASK | T1 ve dağılım hesabı | M4 | `shard-uye3` (#7), `readme-uye3` (#11) |
 | 4 · Sümeyye Nur Kuşçuoğlu | `koordinator/katalog.go`: `katalog.log`, `fsync`, eşzamanlı ADD, koordinatör kurtarma; `scripts/cokme-testi.sh` | T2, T3, T4 | M3 | `katalog-uye4` (#4), `cokme-testi-uye4` (#5), `t4-uye4` (#6), `readme-uye4` |
 

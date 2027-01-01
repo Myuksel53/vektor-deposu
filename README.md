@@ -75,7 +75,7 @@ Sıra: `metin.dat`'a 41 bayt (16 bayt başlık + 25 bayt metin) → `fsync` → 
 
 **Neden bu sıra?** İstemciye `OK` denmesi, kaydın iki dosyada da diske indiği anlamına gelmelidir. Metin önce yazıldığı için çökme sonrası iki dosyadan yalnızca `metin.dat`'ın fazla olması beklenir; bu durum kurtarmada çözülür (aşağıda). Sıra tersine olsaydı `vektor.dat`'ta metni olmayan vektör kalırdı ve `Ara` sonuçta metin bulamazdı. `fsync` her adımdan sonra çağrılır; yoksa işletim sistemi sayfaları diske istediği sırayla yazabilir ve bu sıra güvencesi kalmaz (bkz. M2).
 
-**Neden idempotent?** Koordinatör zaman aşımında aynı kaydı yeniden gönderebilir ya da çökmeden sonra yeniden kopyalama aynı `id`'yi tekrar yollayabilir. Harita kaydı yalnızca iki `fsync` bittikten sonra eklendiği için, yarım kalmış bir `Kaydet`'in `id`'si haritada yoktur ve yeniden gönderildiğinde baştan yazılır; tam bitmiş bir `Kaydet` tekrar gelirse yazılmaz. Kayıt iki kez yazılmaz.
+**Neden idempotent?** Koordinatör zaman aşımında aynı kaydı yeniden gönderebilir. Harita kaydı yalnızca iki `fsync` bittikten sonra eklendiği için, yarım kalmış bir `Kaydet`'in `id`'si haritada yoktur ve yeniden gönderildiğinde baştan yazılır; tam bitmiş bir `Kaydet` tekrar gelirse yazılmaz. Kayıt iki kez yazılmaz.
 
 **Eşzamanlılık.** Depo `sync.RWMutex` (`d.mu`) ile korunur. `Kaydet` ve `Kapat` yazma kilidi, `Getir` ve `Sayi` okuma kilidi alır.
 
@@ -355,9 +355,7 @@ Ham çıktılar:
 
 **Neden `sahte-embedder` kullanıldı?** M2, `fsync` maliyetini ölçmektedir. Gerçek modelde (`model-embedder`) her `ADD` için vektör hesaplanır ve bu süre ölçüme karışırdı. Sahte embedder vektörü neredeyse anında ürettiği için ölçülen süre büyük ölçüde disk yazımından gelir. Ayrıca gerçek model ayrı ve büyük bir imaj ile çok bellek gerektirir; sahte embedder ile test 8 GB RAM'li makinede de hızlı başlar. `.env` dosyası da sahte embedder'ı testler için önermektedir.
 
-**Sahte embedder ile gerçek model arasındaki fark.** Gerçek model, metnin anlamına göre 384 sayılık bir vektör üretir; anlamca yakın metinlerin vektörleri birbirine yakındır, bu yüzden `ASK` anlamlı sonuç verir. Sahte embedder ise metnin anlamına bakmaz: vektör, metnin baytlarından türetilen sahte bir sayı dizisidir. Aynı metin aynı vektörü verir, ama anlamca yakın metinlerin vektörleri yakın olmaz; `ASK` sonuçları bu yüzden anlamlı değildir. Sahte embedder `Kaydet` ve çökme davranışını denemek için yeterlidir, arama kalitesini denemek için değildir.
-
-**Sahte embedder vektörü nasıl üretiyor?** Ödev şablonundaki örnek (`uygulama/04-pipe-cocuk/cocuk.c`) şöyle çalışır: önce metnin baytlarından FNV-1a hash'i hesaplanır; sonra bu hash'ten doğrusal eşleşmeli bir üreteçle (`h = h*1103515245 + 12345`) 384 sayı üretilir ve her biri yaklaşık −0,5 ile +0,5 aralığına getirilir; 384 × 4 = 1536 bayt stdout'a yazılır. Kümede çalışan `sahte-embedder` programı şablonun taban imajıyla geldiği için kaynak kodunu inceleyemedik; yukarıdaki yöntemin aynısını kullandığını doğrulamadık.
+**Sahte embedder ile gerçek model arasındaki fark.** Gerçek model, metnin anlamına göre vektör üretir. Sahte embedder (`cmd/sahte-embedder/main.go`) ise metni küçük harfe çevirip karakter üçlülerini (ör. "ist", "sta", "tan") hash'ler, bunları 384 boyuta dağıtır ve vektörü birim uzunluğa getirir. Aynı metin aynı vektörü verir; benzer harfli metinler yakın vektörler alır, ama anlam hesaba katılmaz. Bu yüzden `Kaydet` ve çökme davranışını denemek için yeterlidir, arama kalitesini denemek için değildir.
 
 **Yorum.**
 

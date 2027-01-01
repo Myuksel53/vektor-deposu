@@ -16,6 +16,28 @@ Sayılar küçük-endian'dır; `crc32`, metin baytlarının IEEE CRC32 değeridi
 3. `vektor.dat` sonuna eklenir, ardından `fsync`.
 4. Ancak bundan sonra `id → konum` haritasına eklenir ve `nil` dönülür; `mmap` eşlemesine yeni kayıt sayısı bildirilir.
 
+**Tek bir `Kaydet`'in sistem çağrıları.** Yazma sırası `strace` ile gösterilmiştir. Geçici bir küme (2 düğüm, `R=2`, `DEPO=disk`, `YERLESIM=shard`, `sahte-embedder`; Docker Desktop, macOS) kurulmuş, `dugum-1` izlenirken tek bir `ADD` gönderilmiştir:
+
+```bash
+docker compose exec --index 1 dugum sh -c 'strace -f -tt -y -e trace=write,fsync -p $(pidof dugum)'
+# başka bir terminalde
+docker compose exec koordinator bash /kod/scripts/sor.sh "ADD 1 Draven kuşağı çaldı."
+```
+
+Çıktının `Kaydet` kısmı (öncesindeki ve sonrasındaki soket yazmaları çıkarılmıştır):
+
+```
+13    18:57:55.274992 write(4</veri/dugum-1/metin.dat>, "\1\0\0\0\0\0\0\0\31\0\0\0,P\232:Draven ku\305\237a\304\237\304\261"..., 41 <unfinished ...>
+11    18:57:55.275048 <... write resumed>) = 39
+13    18:57:55.275309 <... write resumed>) = 41
+13    18:57:55.275335 fsync(4</veri/dugum-1/metin.dat>) = 0
+13    18:57:55.276315 write(7</veri/dugum-1/vektor.dat>, "\1\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"..., 1544) = 1544
+13    18:57:55.276381 fsync(7</veri/dugum-1/vektor.dat>) = 0
+13    18:57:55.277261 write(12<socket:[4545]>, "\0\0\16\1\4\0\0\0\1\210_\213\35u\320b\r&=LMed\0\0\5\0\0\0\0\0\1"..., 70) = 70
+```
+
+Sıra: `metin.dat`'a 41 bayt (16 bayt başlık + 25 bayt metin) → `fsync` → `vektor.dat`'a 1544 bayt → `fsync` → sokete 70 baytlık yazma (gRPC cevabı). Cevap iki `fsync` de `0` döndükten sonra yazılmaktadır. `<unfinished ...>` ve `<... write resumed>` satırları, aynı anda başka bir iş parçacığının soket yazması araya girdiği için `strace`'in bir çağrıyı iki satıra bölmesidir.
+
 **Neden bu sıra?** İstemciye `OK` denmesi, kaydın iki dosyada da diske indiği anlamına gelmelidir. Metin önce yazıldığı için çökme sonrası iki dosyadan yalnızca `metin.dat`'ın fazla olması beklenir; bu durum kurtarmada çözülür (aşağıda). Sıra tersine olsaydı `vektor.dat`'ta metni olmayan vektör kalırdı ve `Ara` sonuçta metin bulamazdı. `fsync` her adımdan sonra çağrılır; yoksa işletim sistemi sayfaları diske istediği sırayla yazabilir ve bu sıra güvencesi kalmaz (bkz. M2).
 
 **Neden idempotent?** Koordinatör zaman aşımında aynı kaydı yeniden gönderebilir ya da çökmeden sonra yeniden kopyalama aynı `id`'yi tekrar yollayabilir. Harita kaydı yalnızca iki `fsync` bittikten sonra eklendiği için, yarım kalmış bir `Kaydet`'in `id`'si haritada yoktur ve yeniden gönderildiğinde baştan yazılır; tam bitmiş bir `Kaydet` tekrar gelirse yazılmaz. Kayıt iki kez yazılmaz.
@@ -32,6 +54,8 @@ Düğüm `kill -9` ile ölürse bir `Kaydet` iki dosyanın arasında yarım kalm
 4. `id → konum` haritası ilk `n` kayıttan kurulur ve `mmap` eşlemesi kesme işleminden **sonra** yapılır; aksi halde yarım bir kayıt, eşlemenin kayıt sayısını yanlış hesaplatırdı.
 
 **Kayıt sayıları farklı çıkarsa ne yapıyoruz ve neden?** `Kaydet` önce `metin.dat`'a, sonra `vektor.dat`'a yazdığı için iki dosyada ortak olan kayıtlar baştaki `n` tanesidir. Fazlası, istemciye henüz `OK` denmemiş, yarım kalmış bir `Kaydet`'tir. Bu kaydı atmak veri kaybı değildir: istemci `OK` almadığı için yeniden gönderir, `id` haritada olmadığı için kayıt baştan yazılır. Fazlayı tutmaya çalışmak ise vektörü ya da metni eksik bir kaydı canlı bırakır ve `Ara` ile `Getir` birbirini doğrulayamaz.
+
+**Bilinen sınır: dosyanın ortasındaki bozuk metin kaydı.** Yukarıdaki "veri kaybı değildir" açıklaması yalnızca çökme sırasında yarım kalan son kayıt için geçerlidir. `metin.dat`'ın ortasındaki bir kayıtta CRC tutmazsa (örneğin disk bozulması) tarama orada durur; o kayıt ve sonrasındakiler, istemciye `OK` denmiş olsalar bile, iki dosyadan da kesilir. Bu düğüm o kayıtları kaybeder; kayıtlar yalnızca başka düğümlerdeki kopyalarda (`R=2`) kalır.
 
 **Bilinen sınır.** `vektor.dat` kayıtlarında CRC yoktur; kurtarma vektör için yalnızca dosya boyuna ve metin kayıt sayısına bakar. Bu yüzden vektör dosyasının ortasındaki bir bayt bozulması kurtarmada fark edilmez.
 
@@ -61,7 +85,7 @@ PASS
 ok  	vektordeposu/dugum	2.299s
 ```
 
-Bu testler yalnızca düğümün dosya düzeyindeki kurtarmasını sınar. Gerçek `kill -9` ile kümenin tamamının (T2, T3, T4) sonucu `scripts/cokme-testi.sh` çıktısında, Üye 4'ün bölümündedir.
+Bu testler yalnızca düğümün dosya düzeyindeki kurtarmasını sınar. Gerçek `kill -9` ile küme üzerinde yapılan çökme testlerinin (T2, T3, T4) sonuçları [T2, T3, T4: Çökme testleri](#t2-t3-t4-çökme-testleri-üye-4) bölümündedir.
 
 ### M2: Saniyedeki `Kaydet` sayısı (`fsync`'li ve `fsync`'siz)
 

@@ -304,7 +304,7 @@ Yorum:
 ### M4: ASK 10 süresi ve düğüm sayısı (Üye 3)
 
 Ayarlar: KOPYA=1, DEPO=disk, sahte-embedder, düğüm başına yaklaşık 2000 kayıt.
-Makine: i7-12700H (20 iş parçacığı), WSL2 6.18 (3,8 GB bellek), Docker Desktop.
+Makine: i7-12700H (20 iş parçacığı), WSL2 6.18 (3,8 GB bellek), Docker Desktop, Disk: CT1000P3PSSD8 (SSD).
 Komutlar: `yuk ekle -n (düğüm×2000) -es 8`, sonra 3 kez `yuk sor -n 100 -k 10`.
 
 | Düğüm | Kayıt | ASK ort. (3 tekrar) | p95 (3 tekrar ort.) |

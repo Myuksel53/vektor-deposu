@@ -357,6 +357,28 @@ strace -c -e trace=read,write,sendfile /tmp/kopya sendfile /tmp/v.dat
 
 **Yorum:** `read`+`write` veriyi önce programın belleğine, oradan sokete kopyalar. `sendfile`'da veri programa hiç uğramaz; gönderenin çekirdek CPU süresi yaklaşık 6 kat azalır. Toplam süre aynı oranda azalmaz, çünkü alıcı veriyi iki yöntemde de kendi belleğine kopyalar.
 
+### Dil modeli karşılaştırması: küçük ve orta model (Üye 3)
+
+Aynı 25 soru (`veri/ornek-sorular.txt`, `veri/ornek-masal.txt`) iki modelle sorulmuştur. Ayarlar: `model-embedder`, `DEPO=disk`, `YERLESIM=shard`, R=2, 5 düğüm. Makine: i7-12700H, WSL2, Docker Desktop, yalnızca işlemci.
+
+    docker compose exec -T koordinator yuk soru-testi -answer /kod/veri/ornek-sorular.txt
+
+| | Küçük (Qwen3.5-0.8B) | Orta (Qwen3.5-4B) |
+|---|---|---|
+| ASK (kanıt ilk 5'te) | 21 / 25 | 21 / 25 |
+| ANSWER (doğru) | 16 / 25 | 20 / 25 |
+| Kanıt bulunan 21 soruda doğru | 16 | 20 |
+| 25 sorunun toplam süresi | 29 sn | 2m20.508s |
+| WSL belleği | 4 GB | 10 GB |
+
+**Yorum**
+
+- ASK iki denemede de aynıdır, çünkü aramayı dil modeli değil embedding modeli yapar.
+- Kanıt cümlesi ilk 5'te olmayan 4 soruyu iki model de cevaplayamamıştır. Orta model çoğunda bilginin bağlamda olmadığını belirtirken küçük model ilgisiz bir cümleyle cevap vermiştir.
+- Orta model, küçük modelin yanlış yaptığı çıkarım ve toplama sorularını doğru cevaplamıştır. İki model de yaş sorusunda yanılmıştır.
+- WSL 4 GB iken orta model saniyede 0,4 token'a düşmüş, sunucu bir kez yeniden başlamış ve istekler `ERROR URETICI` dönmüştür. Bellek 10 GB yapılınca hata kalmamıştır. O ilk deneme tabloya alınmamıştır.
+- Her model bir kez çalıştırılmıştır.
+
 ## 4. Test sonuçları
 
 | # | Senaryo | Kim | Sonuç |

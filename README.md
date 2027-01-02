@@ -268,19 +268,19 @@ Komut (3 tekrar, her tekrarda farklı `-ilk`: 1000000, 2000000, 3000000):
 bash scripts/strace-dugum.sh 1 sh -c "yuk ekle -n 2500 -es 1 -ilk 1000000 && yuk sor -n 100 -k 10 -es 1"
 ```
 
-R=2 ve 5 düğüm olduğu için bir düğüm ADD'lerin yaklaşık %40'ını alır. Bu yüzden 2.500 ADD gönderildi. dugum-1'e düşen `Kaydet` sayısı, komuttan önce ve sonra STATS'taki kayıt sayısının farkından bulundu: **1005, 1057 ve 1033**. ASK bütün düğümlere sorulduğu için 100 ASK, dugum-1'de 100 `Ara` demektir.
+R=2 ve 5 düğüm olduğu için bir düğüm ADD'lerin yaklaşık %40'ını alır. Bu yüzden 2.500 ADD gönderildi. dugum-1'e düşen `Kaydet` sayısı, komuttan önce ve sonra STATS'taki kayıt sayısının farkından bulundu: **1005, 1057 ve 1033** (ortalama 1032). ASK bütün düğümlere sorulduğu için 100 ASK, dugum-1'de 100 `Ara` demektir.
 
-| Sistem çağrısı | 1. tekrar | 2. tekrar | 3. tekrar | Açıklama |
-|---|---|---|---|---|
-| `fsync` | 2010 | 2114 | 2066 | Her `Kaydet`'te tam 2 tane: önce `metin.dat`, sonra `vektor.dat` (1005 × 2, 1057 × 2, 1033 × 2) |
-| `write` | 5428 | 5693 | 5555 | Her `Kaydet`'te 2 dosya yazması (2010 / 2114 / 2066); kalanı gRPC cevaplarının sokete yazılması |
-| `pread64` | 2017 | 2018 | 2018 | Her `Ara` 10 sonuç döndürür; her sonucun metni `Getir` ile okunur, `Getir` 2 `pread` yapar (başlık + metin): 100 × 10 × 2 = 2.000. Kalan 17–18 çağrı ayrıca izlenmedi |
-| `read` | 6752 (3334 hata) | 7069 (3489 hata) | 6904 (3417 hata) | Soketten okuma. Hatalar `EAGAIN`: Go soketi veri kalmayana kadar okur, sonra `epoll` ile bekler |
-| `epoll_pwait` | 8419 | 8757 | 8515 | Go'nun ağ beklemesi (netpoller) |
-| `futex` | 16082 | 16851 | 16438 | Go çalışma zamanında goroutine'lerin uyutulup uyandırılması, kilitler |
-| `nanosleep` | 41915 | 43987 | 43797 | Go çalışma zamanının arka plan iş parçacığı (sysmon) ve kısa beklemeler |
-| `mmap` | 27 | 1 | 1 | Yalnızca 1 tanesi bizim kodumuzdan: 1. tekrarın ilk `Kaydet`'inde `vektor.dat`'ın 64 MB'lık eşlemesi (`Buyut`). Kalanı Go çalışma zamanının (aşağıya bakınız) |
-| **Toplam** | 83.111 | 86.915 | 85.680 | |
+| Sistem çağrısı | 1. tekrar | 2. tekrar | 3. tekrar | Ortalama | Açıklama |
+|---|---|---|---|---|---|
+| `fsync` | 2010 | 2114 | 2066 | **2063** | Her `Kaydet`'te tam 2 tane: önce `metin.dat`, sonra `vektor.dat` (1005 × 2, 1057 × 2, 1033 × 2) |
+| `write` | 5428 | 5693 | 5555 | **5559** | Her `Kaydet`'te 2 dosya yazması (2010 / 2114 / 2066); kalanı gRPC cevaplarının sokete yazılması |
+| `pread64` | 2017 | 2018 | 2018 | **2018** | Her `Ara` 10 sonuç döndürür; her sonucun metni `Getir` ile okunur, `Getir` 2 `pread` yapar (başlık + metin): 100 × 10 × 2 = 2.000. Kalan 17–18 çağrı ayrıca izlenmedi |
+| `read` | 6752 (3334 hata) | 7069 (3489 hata) | 6904 (3417 hata) | **6908 (3413 hata)** | Soketten okuma. Hatalar `EAGAIN`: Go soketi veri kalmayana kadar okur, sonra `epoll` ile bekler |
+| `epoll_pwait` | 8419 | 8757 | 8515 | **8564** | Go'nun ağ beklemesi (netpoller) |
+| `futex` | 16082 | 16851 | 16438 | **16457** | Go çalışma zamanında goroutine'lerin uyutulup uyandırılması, kilitler |
+| `nanosleep` | 41915 | 43987 | 43797 | **43233** | Go çalışma zamanının arka plan iş parçacığı (sysmon) ve kısa beklemeler |
+| `mmap` | 27 | 1 | 1 | **9,7** | Yalnızca 1 tanesi bizim kodumuzdan: 1. tekrarın ilk `Kaydet`'inde `vektor.dat`'ın 64 MB'lık eşlemesi (`Buyut`). Kalanı Go çalışma zamanının (aşağıya bakınız) |
+| **Toplam** | 83.111 | 86.915 | 85.680 | **85.235** | |
 
 Aynı ölçümde: ortalama 151,4 ADD/sn (152,4 / 150,7 / 151,0), ADD gecikmesi ortalama 6,6 ms.
 

@@ -88,6 +88,8 @@ Eşleme `sync.RWMutex` ile korunur. Aramalar okuma kilidi alır ve aynı anda ç
 ### 1.4 Shard haritası ve yerleşim (Üye 3)
 
 - 1024 shard var. id, splitmix64 ile karıştırılıp shard'a eşlenir; böylece ardışık id'ler de dengeli dağılır.
+- Shard sayısı düğüm sayısından çok büyük seçildi; bu, yükü dengeli dağıtarak T1'deki ±%20 ölçütünü sağlamayı kolaylaştırır.
+- Sonradan katılan düğüm, sıralamada ilk R'ye girdiği shard'ların yeni kayıtlarını alır; eski kayıtlar taşınmaz.
 - Her shard için canlı düğümler rendezvous hashing ile sıralanır, ilk R=2 düğüm seçilir. Bir düğüm ölünce sıradaki devreye girer.
 
 ### 1.5 Okuma ve arama: GET, ASK (Üye 3)
@@ -302,7 +304,7 @@ Yorum:
 ### M4: ASK 10 süresi ve düğüm sayısı (Üye 3)
 
 Ayarlar: KOPYA=1, DEPO=disk, sahte-embedder, düğüm başına yaklaşık 2000 kayıt.
-Makine: i7-12700H (20 iş parçacığı), WSL2 6.18 (3,8 GB bellek), Docker Desktop.
+Makine: i7-12700H (20 iş parçacığı), WSL2 6.18 (3,8 GB bellek), Docker Desktop, Disk: CT1000P3PSSD8 (SSD).
 Komutlar: `yuk ekle -n (düğüm×2000) -es 8`, sonra 3 kez `yuk sor -n 100 -k 10`.
 
 | Düğüm | Kayıt | ASK ort. (3 tekrar) | p95 (3 tekrar ort.) |
@@ -355,6 +357,28 @@ strace -c -e trace=read,write,sendfile /tmp/kopya sendfile /tmp/v.dat
 
 **Yorum:** `read`+`write` veriyi önce programın belleğine, oradan sokete kopyalar. `sendfile`'da veri programa hiç uğramaz; gönderenin çekirdek CPU süresi yaklaşık 6 kat azalır. Toplam süre aynı oranda azalmaz, çünkü alıcı veriyi iki yöntemde de kendi belleğine kopyalar.
 
+### Dil modeli karşılaştırması: küçük ve orta model (Üye 3)
+
+Aynı 25 soru (`veri/ornek-sorular.txt`, `veri/ornek-masal.txt`) iki modelle sorulmuştur. Ayarlar: `model-embedder`, `DEPO=disk`, `YERLESIM=shard`, R=2, 5 düğüm. Makine: i7-12700H, WSL2, Docker Desktop, yalnızca işlemci.
+
+    docker compose exec -T koordinator yuk soru-testi -answer /kod/veri/ornek-sorular.txt
+
+| | Küçük (Qwen3.5-0.8B) | Orta (Qwen3.5-4B) |
+|---|---|---|
+| ASK (kanıt ilk 5'te) | 21 / 25 | 21 / 25 |
+| ANSWER (doğru) | 16 / 25 | 20 / 25 |
+| Kanıt bulunan 21 soruda doğru | 16 | 20 |
+| 25 sorunun toplam süresi | 29 sn | 2m20.508s |
+| WSL belleği | 4 GB | 10 GB |
+
+**Yorum**
+
+- ASK iki denemede de aynıdır, çünkü aramayı dil modeli değil embedding modeli yapar.
+- Kanıt cümlesi ilk 5'te olmayan 4 soruyu iki model de cevaplayamamıştır. Orta model çoğunda bilginin bağlamda olmadığını belirtirken küçük model ilgisiz bir cümleyle cevap vermiştir.
+- Orta model, küçük modelin yanlış yaptığı çıkarım ve toplama sorularını doğru cevaplamıştır. İki model de yaş sorusunda yanılmıştır.
+- WSL 4 GB iken orta model saniyede 0,4 token'a düşmüş, sunucu bir kez yeniden başlamış ve istekler `ERROR URETICI` dönmüştür. Bellek 10 GB yapılınca hata kalmamıştır. O ilk deneme tabloya alınmamıştır.
+- Her model bir kez çalıştırılmıştır.
+
 ## 4. Test sonuçları
 
 | # | Senaryo | Kim | Sonuç |
@@ -368,7 +392,7 @@ strace -c -e trace=read,write,sendfile /tmp/kopya sendfile /tmp/v.dat
 
 ### T1: Dağılım (Üye 3)
 
-T1 (R=2, 5 düğüm, 10.000 ADD, 8 bağlantı, sahte-embedder): 10.000 OK, 41,12 sn, 243,2 ADD/sn.
+T1 (R=2, 5 düğüm, 10.000 ADD, 8 bağlantı, sahte-embedder): 10.000 OK, 56,03 sn, 178,5 ADD/sn.
 
 | Düğüm | Kayıt | Ortalamadan sapma |
 |---|---|---|
@@ -379,6 +403,17 @@ T1 (R=2, 5 düğüm, 10.000 ADD, 8 bağlantı, sahte-embedder): 10.000 OK, 41,12
 | 5 | 4143 | +%3,6 |
 
 Ortalama = 10.000 × 2 / 5 = 4000. İzin verilen aralık 3200–4800. Bütün düğümler aralıkta, ölçüt sağlanıyor.
+
+T1 sonrası `STATS` çıktısı:
+
+```
+DUGUM 1 172.18.0.8:7100 CANLI 4084
+DUGUM 2 172.18.0.3:7100 CANLI 4132
+DUGUM 3 172.18.0.7:7100 CANLI 3703
+DUGUM 4 172.18.0.6:7100 CANLI 3938
+DUGUM 5 172.18.0.4:7100 CANLI 4143
+TOPLAM 10000
+```
 
 ### T2, T3, T4: Çökme testleri (Üye 4)
 
